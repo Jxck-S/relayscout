@@ -43,7 +43,10 @@ impl Health {
         self.last_checked = t;
         if ok {
             self.last_ok = Some(t);
-            self.last_rtt_ms = rtt_ms;
+            self.last_rtt_ms = match (self.last_rtt_ms, rtt_ms) {
+                (Some(old), Some(new)) => Some(old.saturating_mul(3).saturating_add(new) / 4),
+                (_, v) => v,
+            };
             self.last_error = None;
         } else {
             self.last_error = error;
@@ -85,6 +88,10 @@ pub struct AccountState {
     pub current_blossom: Vec<String>,
     pub relay_list_created_at: Option<u64>,
     pub blossom_list_created_at: Option<u64>,
+    pub relay_event_id: Option<String>,
+    pub blossom_event_id: Option<String>,
+    pub relay_sent: Option<(String, u64)>,
+    pub blossom_sent: Option<(String, u64)>,
     pub last_reconcile: Option<u64>,
     pub last_publish: Option<u64>,
     pub last_message: Option<String>,
@@ -132,6 +139,7 @@ pub struct State {
     /// How the last sample was taken: authors followed by the managed
     /// accounts ("trusted") or the public sample ("public"), and how many
     /// followed authors there were.
+    pub discovery_version: u8,
     pub sample_mode: Option<String>,
     pub trusted_authors: usize,
 }

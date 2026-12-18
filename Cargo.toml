@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+subtle = "2.6"
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
 aes-gcm = { version = "0.11.1", features = ["getrandom"] }
 anyhow = "1.0.105"
 argon2 = { version = "0.6.0", features = ["getrandom"] }

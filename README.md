@@ -20,15 +20,19 @@ when something should change.
 - **Your schedule.** Hourly, daily, weekly, or anything in between, per account.
 - **Preview first.** New accounts start in dry-run mode and show exactly what
   would change before anything is published.
-- **Hard to fool.** Popularity is counted among the people your accounts
-  follow, so fake accounts can't push junk relays into your lists.
-- **Keys stay locked up.** Private keys are encrypted at rest, optionally
-  behind a passphrase, and never shown again after you add them.
+- **Trusted discovery** counts administrator-owned accounts and their follows.
+  An administrator can explicitly select public discovery instead.
+- **Key custody** uses encrypted storage and requires a passphrase on first
+  initialization unless you supply an external master key or opt out.
 
 ## Quick start (Docker)
 
 ```sh
-docker run -d --name relayscout -p 127.0.0.1:8787:8787 -v relayscout:/data \
+umask 077
+openssl rand -hex 32 > passphrase
+# Back up this secret separately before giving the service UID read access.
+sudo chown 10001 passphrase
+docker run -d --mount "type=bind,src=$PWD/passphrase,dst=/run/vault,readonly" -e RELAYSCOUT_PASSPHRASE_FILE=/run/vault --name relayscout -p 127.0.0.1:8787:8787 -v relayscout:/data \
   ghcr.io/jxck-s/relayscout:latest
 docker logs relayscout   # copy the setup token
 ```
@@ -42,26 +46,28 @@ account. Then:
 
 That's it. relayscout keeps checking on the schedule you set.
 
-## Protect your keys (recommended)
+## Protect your keys
 
-Stored keys are encrypted with a master key in the data folder. Add a
-passphrase so a copied data folder or backup is useless on its own. The
-easiest way is the [Compose file](deploy/compose.yaml):
+Use a separate, private secret file readable by the process (UID 10001 in the
+Linux image). The [Compose file](deploy/compose.yaml) expects this file beside
+the YAML. Back up the passphrase separately from the volume containing
+`master.key` and SQLite. Never regenerate the secret when upgrading.
 
-```sh
-curl -O https://raw.githubusercontent.com/Jxck-S/relayscout/main/deploy/compose.yaml
-echo 'a long passphrase you will remember' > passphrase && chmod 600 passphrase
-docker compose up -d && docker compose logs   # copy the setup token
-```
+For an existing plain key run `relayscout set-passphrase` before upgrading,
+or supply the passphrase file on startup. A previously wrapped vault starts
+locked if the passphrase is omitted. An admin can unlock it in the UI.
+`RELAYSCOUT_ALLOW_UNPROTECTED_KEY=1` explicitly permits plaintext storage
+and should be used only for recovery.
 
-If you start without the passphrase, the dashboard asks an admin to unlock it
-before anything is published. **Back up the data volume and remember the
-passphrase.** Without both, stored keys can't be recovered and have to be
-added again.
+See the [local security issue checklist](docs/security-issues.md) for
+migration and behavior changes.
 
 ## Running it on a server
 
-Put relayscout behind HTTPS (Caddy, nginx, Traefik) and set:
+Keep the HTTP listener on loopback. For remote access, use an SSH tunnel
+or terminate HTTPS at a trusted reverse proxy. Preserve the original Host
+including any nonstandard port, overwrite forwarded addresses, and restrict
+direct backend access. For HTTPS set the following options.
 
 | Setting | What it does |
 |---|---|
@@ -90,8 +96,7 @@ Commands:
 ## Other ways to install
 
 - **Ansible:** [deploy/ansible/relayscout.yml](deploy/ansible/relayscout.yml)
-  installs or updates it on any host with Docker, listening on the host's LAN
-  address with a random passphrase.
+  installs or updates it on any host with Docker, listening on loopback with a random passphrase.
 - **Binary:** download a Linux build from
   [Releases](https://github.com/Jxck-S/relayscout/releases) and run
   `./relayscout` (the dashboard is built in).

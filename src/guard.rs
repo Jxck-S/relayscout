@@ -6,10 +6,7 @@
 //! resolved and every address checked:
 //! - HTTP (reqwest) uses [`PublicResolver`], so the check and the connection
 //!   use the same addresses, and redirects are off.
-//! - Websockets (nostr-sdk) are checked with [`public_url`] right before
-//!   connecting. A DNS server that answers differently a moment later could
-//!   still slip past that; the window is small and the probe only learns
-//!   "answered or not".
+//! - WebSockets connect directly to the approved socket addresses.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -60,10 +57,14 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 /// Resolve `host:port` and return only public addresses; an error if there
 /// are none (so a name that resolves to anything private fails closed).
 pub async fn resolve_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| "unreachable (DNS)".to_string())?
-        .collect();
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| "DNS timeout")?
+    .map_err(|_| "unreachable (DNS)".to_string())?
+    .collect();
     if addrs.is_empty() {
         return Err("unreachable (DNS)".into());
     }
@@ -73,36 +74,6 @@ pub async fn resolve_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, St
         return Err("refused: resolves to a private address".into());
     }
     Ok(addrs)
-}
-
-/// Check a ws(s):// or http(s):// URL's host resolves to public addresses only.
-pub async fn public_url(url: &str) -> Result<(), String> {
-    let u = url::Url::parse(url).map_err(|_| "bad url".to_string())?;
-    let host = u.host_str().ok_or_else(|| "bad url".to_string())?;
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        return if is_public(ip) {
-            Ok(())
-        } else {
-            Err("refused: private address".into())
-        };
-    }
-    let port = u.port_or_known_default().unwrap_or(443);
-    resolve_public(host, port).await.map(|_| ())
-}
-
-/// Keep only URLs whose hosts resolve to public addresses.
-pub async fn keep_public(urls: &[String]) -> Vec<String> {
-    let checks = futures::future::join_all(urls.iter().map(|u| async move {
-        match public_url(u).await {
-            Ok(()) => Some(u.clone()),
-            Err(e) => {
-                tracing::debug!("skipping {u}: {e}");
-                None
-            }
-        }
-    }))
-    .await;
-    checks.into_iter().flatten().collect()
 }
 
 /// reqwest DNS resolver that only hands out public addresses.
@@ -176,8 +147,8 @@ mod tests {
 
     #[tokio::test]
     async fn names_resolving_to_loopback_are_refused() {
-        assert!(public_url("wss://localhost").await.is_err());
-        assert!(public_url("https://127.0.0.1/").await.is_err());
-        assert!(public_url("https://[::1]/").await.is_err());
+        assert!(resolve_public("localhost", 443).await.is_err());
+        assert!(resolve_public("127.0.0.1", 443).await.is_err());
+        assert!(resolve_public("::1", 443).await.is_err());
     }
 }

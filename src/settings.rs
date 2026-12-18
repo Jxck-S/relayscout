@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::urls;
 
 /// Global settings, admin only.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
     /// Indexer relays: read to discover and look up lists, and sent each
@@ -31,12 +31,11 @@ pub struct Settings {
     pub alert_webhook: Option<String>,
     /// Master switch. Off: every account runs as a dry run.
     pub publishing_enabled: bool,
-    /// Count only the lists of people the managed accounts follow (and the
+    /// Count only the lists of people administrator-owned accounts follow (and the
     /// accounts themselves) toward popularity. Anyone can publish lists from
     /// thousands of fresh keys, so a plain public sample can be gamed.
     pub trusted_discovery: bool,
-    /// Below this many followed people with lists, fall back to the public
-    /// sample.
+    /// Keep the previous trusted sample below this threshold.
     pub min_trusted_authors: usize,
     /// A relay or server first seen in discovery is only picked
     /// automatically after this many days.
@@ -98,7 +97,7 @@ impl Settings {
         self.max_relay_probes = self.max_relay_probes.clamp(5, 500);
         self.max_blossom_probes = self.max_blossom_probes.clamp(5, 500);
         self.dead_after_failures = self.dead_after_failures.max(1);
-        self.min_trusted_authors = self.min_trusted_authors.clamp(1, 10_000);
+        self.min_trusted_authors = self.min_trusted_authors.clamp(1, 5000);
         self.candidate_min_age_days = self.candidate_min_age_days.min(90);
         self.alert_webhook = self
             .alert_webhook
@@ -243,7 +242,7 @@ fn host_list(list: &[String], what: &str) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for s in list
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
     {
         if !out.contains(&s) {

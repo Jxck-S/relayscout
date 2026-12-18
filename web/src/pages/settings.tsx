@@ -83,7 +83,7 @@ export function SettingsPage() {
           <CardHeader>
             <CardTitle className="text-base">Seed relays</CardTitle>
             <CardDescription>
-              Indexers used to discover lists and look up each account's current lists. Accounts' profiles and lists are also sent here. They're never put in anyone's relay list.
+              Indexers used to discover lists and look up each account's current lists. Account lists are also sent here. They're never put in anyone's relay list.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -133,12 +133,12 @@ export function SettingsPage() {
           <CardContent className="space-y-4">
             <div className="flex items-start justify-between gap-4">
               <div className="space-y-1">
-                <Label htmlFor="trusted">Only count people the managed accounts follow</Label>
-                <p className="text-xs text-muted-foreground">Falls back to the public sample until enough followed people have lists.</p>
+                <Label htmlFor="trusted">Use accounts owned by admins and their follows</Label>
+                <p className="text-xs text-muted-foreground">Keep the previous trusted sample when too few lists are available. Disable to use public discovery.</p>
               </div>
               <Switch id="trusted" checked={d.trusted_discovery} onCheckedChange={(v) => set({ trusted_discovery: v })} />
             </div>
-            <NumberField id="mta" label="Followed people needed" hint="With fewer relay lists than this, the public sample is used" value={d.min_trusted_authors} onChange={(n) => set({ min_trusted_authors: n })} min={1} max={10000} />
+            <NumberField id="mta" label="Followed people needed" hint="Minimum relay lists for trusted discovery" value={d.min_trusted_authors} onChange={(n) => set({ min_trusted_authors: n })} min={1} max={5000} />
             <NumberField id="age" label="New candidates wait" hint="Days before a newly discovered server can be picked automatically" value={d.candidate_min_age_days} onChange={(n) => set({ candidate_min_age_days: n })} min={0} max={90} suffix="days" />
           </CardContent>
         </Card>

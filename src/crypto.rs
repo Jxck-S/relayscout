@@ -160,12 +160,15 @@ fn wrap(master: &[u8; 32], passphrase: &str) -> Result<String> {
 }
 
 fn unwrap_key(w: &WrappedKey, passphrase: &str) -> Result<Zeroizing<[u8; 32]>> {
-    if w.kdf != "argon2id" {
-        bail!("unknown key derivation {}", w.kdf);
-    }
-    // A tampered file could otherwise lower the cost of guessing.
-    if w.m_kib < KDF_M_KIB || w.t < KDF_T {
-        bail!("master.key uses weaker key derivation settings than allowed");
+    if w.format != "relayscout-wrapped-key-v2"
+        || w.kdf != "argon2id"
+        || w.m_kib != KDF_M_KIB
+        || w.t != KDF_T
+        || w.p != KDF_P
+        || w.salt.len() != 32
+        || w.blob.len() != 2 * (1 + X_NONCE + GCM_NONCE + 32 + 32)
+    {
+        bail!("unsupported master.key format or parameters");
     }
     let k = kdf(passphrase, &hex::decode(&w.salt)?, w.m_kib, w.t, w.p)?;
     let pt = Cascade::new(&k, b"relayscout key wrap")
@@ -185,6 +188,7 @@ enum KeyFile {
 }
 
 fn read_key_file(p: &Path) -> Result<KeyFile> {
+    anyhow::ensure!(p.metadata()?.len() <= 4096, "oversized master.key");
     let text = Zeroizing::new(std::fs::read_to_string(p)?);
     let t = text.trim();
     if t.starts_with('{') {
@@ -198,33 +202,26 @@ fn read_key_file(p: &Path) -> Result<KeyFile> {
     }
 }
 
-/// The passphrase from `RELAYSCOUT_PASSPHRASE` or the file named in
-/// `RELAYSCOUT_PASSPHRASE_FILE` (e.g. a Docker secret).
-///
-/// Read once by [`take_passphrase_env`] before any threads start, which also
-/// removes `RELAYSCOUT_PASSPHRASE` from the environment (it would otherwise
-/// stay readable in /proc/PID/environ).
-pub fn passphrase_from_env() -> Result<Option<Zeroizing<String>>> {
-    let slot = PASSPHRASE.get_or_init(|| Ok(read_passphrase_env()));
-    match slot {
-        Ok(Ok(p)) => Ok(p.clone()),
-        Ok(Err(e)) => Err(anyhow!("{e}")),
-        Err(()) => Ok(None),
-    }
+pub struct Secrets {
+    pass: Option<Zeroizing<String>>,
+    master: Option<Zeroizing<String>>,
 }
 
-type PassSlot = Result<std::result::Result<Option<Zeroizing<String>>, String>, ()>;
-static PASSPHRASE: std::sync::OnceLock<PassSlot> = std::sync::OnceLock::new();
+pub fn take_secrets() -> Result<Secrets> {
+    let pass = read_passphrase_env().map_err(|e| anyhow!(e))?;
+    let master = std::env::var("RELAYSCOUT_MASTER_KEY")
+        .ok()
+        .map(Zeroizing::new);
+    // SAFETY: called before starting any threads.
+    unsafe {
+        std::env::remove_var("RELAYSCOUT_PASSPHRASE");
+        std::env::remove_var("RELAYSCOUT_MASTER_KEY");
+    }
+    Ok(Secrets { pass, master })
+}
 
-/// Read the passphrase from the environment and scrub the variable. Call at
-/// the very start of `main`, while the process is still single-threaded.
-pub fn take_passphrase_env() {
-    let v = read_passphrase_env();
-    // SAFETY: called before any other thread exists (start of main, before
-    // the tokio runtime is built), so nothing reads the environment
-    // concurrently.
-    unsafe { std::env::remove_var("RELAYSCOUT_PASSPHRASE") };
-    let _ = PASSPHRASE.set(Ok(v));
+fn allow_plain() -> bool {
+    std::env::var("RELAYSCOUT_ALLOW_UNPROTECTED_KEY").as_deref() == Ok("1")
 }
 
 fn read_passphrase_env() -> std::result::Result<Option<Zeroizing<String>>, String> {
@@ -272,20 +269,24 @@ impl Vault {
     /// `master.key` in the data dir, created on first run (wrapped when a
     /// passphrase is given). A plain key file is wrapped as soon as a
     /// passphrase is supplied.
-    pub fn load(data_dir: &Path) -> Result<Self> {
+    pub fn load(data_dir: &Path, secrets: Secrets, existing: bool) -> Result<Self> {
         let path = data_dir.join(KEY_FILE);
-        if let Ok(v) = std::env::var("RELAYSCOUT_MASTER_KEY")
+        if let Some(v) = secrets.master
             && !v.trim().is_empty()
         {
             let k =
                 decode_key(v.trim()).context("RELAYSCOUT_MASTER_KEY must be 64 hex characters")?;
             return Ok(Self::open_with(path, false, &k));
         }
-        let pass = passphrase_from_env()?;
+        let pass = secrets.pass;
         if let Some(p) = &pass {
             check_passphrase(p)?;
         }
         if !path.exists() {
+            anyhow::ensure!(
+                !existing,
+                "missing master.key for existing vault, restore it from backup"
+            );
             let k: Zeroizing<[u8; 32]> = Zeroizing::new(random_bytes());
             return match &pass {
                 Some(p) => {
@@ -297,7 +298,11 @@ impl Vault {
                     Ok(Self::open_with(path, true, &k))
                 }
                 None => {
-                    write_private(&path, &hex::encode(*k), false)?;
+                    anyhow::ensure!(
+                        allow_plain(),
+                        "set RELAYSCOUT_PASSPHRASE_FILE to initialize a protected vault"
+                    );
+                    write_private(&path, &Zeroizing::new(hex::encode(*k)), false)?;
                     tracing::warn!(
                         "created {} unprotected: anyone with this file can decrypt the stored keys. \
                          Set RELAYSCOUT_PASSPHRASE (or run `relayscout set-passphrase`) to protect it",
@@ -315,6 +320,10 @@ impl Vault {
                     Ok(Self::open_with(path, true, &k))
                 }
                 None => {
+                    anyhow::ensure!(
+                        allow_plain(),
+                        "protect existing master.key with set-passphrase"
+                    );
                     tracing::warn!(
                         "{} is not passphrase-protected (see `relayscout set-passphrase`)",
                         path.display()
@@ -355,7 +364,6 @@ impl Vault {
         Self::open_with(PathBuf::new(), false, key)
     }
 
-    #[cfg(test)]
     pub fn locked(path: PathBuf) -> Self {
         Self {
             path,
@@ -381,16 +389,9 @@ impl Vault {
             .map(|u| u.fingerprint.clone())
     }
 
-    /// Forget the key again (e.g. it turned out not to match the database).
-    pub fn lock(&self) {
-        if let Ok(mut u) = self.unlocked.write() {
-            *u = None;
-        }
-    }
-
     /// Unlock with the passphrase. Slow on purpose (Argon2id): run it off the
     /// async threads.
-    pub fn unlock(&self, passphrase: &str) -> Result<()> {
+    pub fn unlock(&self, passphrase: &str, verify: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
         if !self.is_locked() {
             return Ok(());
         }
@@ -398,10 +399,15 @@ impl Vault {
             bail!("master.key is not passphrase-protected");
         };
         let k = unwrap_key(&w, passphrase)?;
+        let candidate = Self::open_with(self.path.clone(), true, &k);
+        verify(&candidate)?;
         *self
             .unlocked
             .write()
-            .map_err(|_| anyhow!("lock poisoned"))? = Some(Unlocked::new(&k));
+            .map_err(|_| anyhow!("lock poisoned"))? = candidate
+            .unlocked
+            .into_inner()
+            .map_err(|_| anyhow!("lock poisoned"))?;
         Ok(())
     }
 
@@ -423,7 +429,9 @@ impl Vault {
             .as_ref()
             .ok_or_else(|| anyhow!("the key vault is locked"))?;
         if let Some(pt) = u.cascade.open(blob, aad.as_bytes()) {
-            let s = String::from_utf8(pt.to_vec()).context("stored key is not text")?;
+            let s = std::str::from_utf8(&pt)
+                .context("stored key is not text")?
+                .to_owned();
             return Ok((Zeroizing::new(s), false));
         }
         if blob.len() > GCM_NONCE {
@@ -438,7 +446,9 @@ impl Vault {
                 )
             {
                 let pt = Zeroizing::new(pt);
-                let s = String::from_utf8(pt.to_vec()).context("stored key is not text")?;
+                let s = std::str::from_utf8(&pt)
+                    .context("stored key is not text")?
+                    .to_owned();
                 return Ok((Zeroizing::new(s), true));
             }
         }
@@ -613,8 +623,15 @@ mod tests {
         };
         assert!(v.is_locked());
         assert!(v.seal("x", "pk").is_err());
-        assert!(v.unlock("wrong passphrase!").is_err());
-        v.unlock("correct horse battery").unwrap();
+        assert!(v.unlock("wrong passphrase!", |_| Ok(())).is_err());
+        assert!(
+            v.unlock("correct horse battery", |_| bail!(
+                "fingerprint unavailable"
+            ))
+            .is_err()
+        );
+        assert!(v.is_locked());
+        v.unlock("correct horse battery", |_| Ok(())).unwrap();
         assert_eq!(v.open(&sealed, "pk").unwrap().0.as_str(), "nsec1x");
 
         assert!(set_passphrase(&dir, Some("nope nope nope"), "another passphrase").is_err());

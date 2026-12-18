@@ -34,7 +34,7 @@ impl Throttle {
             .is_some_and(|(n, since)| *n >= self.max && now().saturating_sub(*since) < self.window)
     }
 
-    pub fn fail(&self, key: &str) {
+    pub fn reserve(&self, key: &str) -> bool {
         let t = now();
         let mut m = self.lock();
         if m.len() >= CAP && !m.contains_key(key) {
@@ -52,7 +52,21 @@ impl Throttle {
         if t.saturating_sub(e.1) >= self.window {
             *e = (0, t);
         }
+        if e.0 >= self.max {
+            return false;
+        }
         e.0 += 1;
+        true
+    }
+
+    pub fn refund(&self, key: &str) {
+        if let Some(e) = self.lock().get_mut(key) {
+            e.0 = e.0.saturating_sub(1);
+        }
+    }
+
+    pub fn fail(&self, key: &str) {
+        self.reserve(key);
     }
 
     pub fn clear(&self, key: &str) {

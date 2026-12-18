@@ -28,6 +28,7 @@ pub struct User {
 
 #[derive(Debug, Clone)]
 pub struct Account {
+    pub revision: i64,
     pub id: i64,
     pub user_id: i64,
     pub label: String,
@@ -112,19 +113,24 @@ fn account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     let settings: String = r.get(5)?;
     let state: String = r.get(6)?;
     Ok(Account {
+        revision: r.get(9)?,
         id: r.get(0)?,
         user_id: r.get(1)?,
         label: r.get(2)?,
         pubkey: r.get(3)?,
         nsec_enc: r.get(4)?,
-        settings: serde_json::from_str(&settings).unwrap_or_default(),
-        state: serde_json::from_str(&state).unwrap_or_default(),
+        settings: serde_json::from_str(&settings).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+        })?,
+        state: serde_json::from_str(&state).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+        })?,
         next_run_at: r.get::<_, i64>(7)? as u64,
         created_at: r.get::<_, i64>(8)? as u64,
     })
 }
 const ACCOUNT_COLS: &str =
-    "id, user_id, label, pubkey, nsec_enc, settings, state, next_run_at, created_at";
+    "id, user_id, label, pubkey, nsec_enc, settings, state, next_run_at, created_at, revision";
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
@@ -148,6 +154,23 @@ impl Db {
         conn.pragma_update(None, "secure_delete", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA)?;
+        // Persistent high-water marks also cover databases created before this migration.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS identities (name TEXT PRIMARY KEY, last INTEGER NOT NULL);
+        INSERT OR IGNORE INTO identities SELECT 'users',coalesce(max(id),0) FROM users;
+        INSERT OR IGNORE INTO identities SELECT 'accounts',coalesce(max(id),0) FROM accounts;
+        CREATE TRIGGER IF NOT EXISTS new_user_id AFTER INSERT ON users BEGIN UPDATE identities SET last=max(last,new.id) WHERE name='users'; END;
+        CREATE TRIGGER IF NOT EXISTS new_account_id AFTER INSERT ON accounts BEGIN UPDATE identities SET last=max(last,new.id) WHERE name='accounts'; END;")?;
+        if !tx
+            .prepare("SELECT * FROM accounts")?
+            .column_names()
+            .any(|n| n == "revision")
+        {
+            tx.execute_batch(
+                "ALTER TABLE accounts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        tx.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -177,7 +200,7 @@ impl Db {
 
     pub fn settings(&self) -> Result<Settings> {
         Ok(match self.kv_get("settings")? {
-            Some(s) => serde_json::from_str(&s).unwrap_or_default(),
+            Some(s) => serde_json::from_str(&s)?,
             None => Settings::default(),
         })
     }
@@ -220,11 +243,11 @@ impl Db {
     ) -> Result<Option<i64>> {
         let c = self.c();
         let sql = if only_if_first {
-            "INSERT INTO users(username, password_hash, is_admin, must_change_password, created_at)
-             SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM users)"
+            "INSERT INTO users(id,username, password_hash, is_admin, must_change_password, created_at)
+             SELECT (SELECT last+1 FROM identities WHERE name='users'),?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM users)"
         } else {
-            "INSERT INTO users(username, password_hash, is_admin, must_change_password, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)"
+            "INSERT INTO users(id,username, password_hash, is_admin, must_change_password, created_at)
+             VALUES ((SELECT last+1 FROM identities WHERE name='users'),?1, ?2, ?3, ?4, ?5)"
         };
         let n = c.execute(
             sql,
@@ -262,20 +285,37 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn set_password(&self, id: i64, hash: &str, must_change: bool) -> Result<()> {
+    pub fn set_password(
+        &self,
+        user: &User,
+        hash: &str,
+        must_change: bool,
+        keep: Option<&str>,
+    ) -> Result<()> {
         let c = self.c();
-        c.execute(
-            "UPDATE users SET password_hash = ?2, must_change_password = ?3 WHERE id = ?1",
-            params![id, hash, must_change],
+        let tx = c.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE users SET password_hash=?2,must_change_password=?3
+             WHERE id=?1 AND password_hash=?4",
+            params![user.id, hash, must_change, user.password_hash],
         )?;
+        anyhow::ensure!(changed == 1, "credentials changed");
+        tx.execute(
+            "DELETE FROM sessions WHERE user_id=?1 AND token_hash IS NOT ?2",
+            params![user.id, keep],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn set_admin(&self, id: i64, is_admin: bool) -> Result<()> {
-        self.c().execute(
-            "UPDATE users SET is_admin = ?2 WHERE id = ?1",
+        let changed = self.c().execute(
+            "UPDATE users SET is_admin=?2
+             WHERE id=?1 AND (?2 OR NOT is_admin OR EXISTS(SELECT 1 FROM users
+             WHERE is_admin AND id<>?1))",
             params![id, is_admin],
         )?;
+        anyhow::ensure!(changed == 1, "missing user or last admin");
         Ok(())
     }
 
@@ -288,20 +328,26 @@ impl Db {
     }
 
     pub fn delete_user(&self, id: i64) -> Result<()> {
-        self.c().execute("DELETE FROM users WHERE id = ?1", [id])?;
+        let changed = self.c().execute(
+            "DELETE FROM users
+             WHERE id=?1 AND (NOT is_admin OR EXISTS(SELECT 1 FROM users
+             WHERE is_admin AND id<>?1))",
+            [id],
+        )?;
+        anyhow::ensure!(changed == 1, "missing user or last admin");
         Ok(())
     }
 
     // ---- sessions ----
 
-    pub fn create_session(&self, token_hash: &str, user_id: i64) -> Result<()> {
+    pub fn create_session(&self, token_hash: &str, user_id: i64, verified: &str) -> Result<()> {
         let t = now();
         let c = self.c();
         c.execute("DELETE FROM sessions WHERE expires_at < ?1", [t as i64])?;
-        c.execute(
-            "INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
-            params![token_hash, user_id, t as i64, (t + SESSION_SECS) as i64],
-        )?;
+        anyhow::ensure!(c.execute(
+            "INSERT INTO sessions(token_hash, user_id, created_at, expires_at) SELECT ?1,?2,?3,?4 FROM users WHERE id=?2 AND password_hash=?5",
+            params![token_hash, user_id, t as i64, (t + SESSION_SECS) as i64,verified],
+        )?==1,"credentials changed");
         // Keep the newest few sessions per user.
         c.execute(
             "DELETE FROM sessions WHERE user_id = ?1 AND token_hash NOT IN \
@@ -336,17 +382,7 @@ impl Db {
         Ok(())
     }
 
-    /// Log a user out everywhere except, optionally, one session.
-    pub fn delete_user_sessions(&self, user_id: i64, keep: Option<&str>) -> Result<()> {
-        self.c().execute(
-            "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
-            params![user_id, keep.unwrap_or("")],
-        )?;
-        Ok(())
-    }
-
-    // ---- accounts ----
-
+    // ---- managed accounts ----
     pub fn create_account(
         &self,
         user_id: i64,
@@ -357,8 +393,8 @@ impl Db {
     ) -> Result<i64> {
         let c = self.c();
         c.execute(
-            "INSERT INTO accounts(user_id, label, pubkey, nsec_enc, settings, created_at, next_run_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            "INSERT INTO accounts(id,user_id, label, pubkey, nsec_enc, settings, created_at, next_run_at)
+             VALUES ((SELECT last+1 FROM identities WHERE name='accounts'),?1, ?2, ?3, ?4, ?5, ?6, 0)",
             params![
                 user_id,
                 label,
@@ -412,54 +448,106 @@ impl Db {
 
     pub fn update_account_settings(
         &self,
-        id: i64,
+        a: &Account,
         label: &str,
         settings: &AccountSettings,
-        next_run_at: u64,
+        next: u64,
     ) -> Result<()> {
-        self.c().execute(
-            "UPDATE accounts SET label = ?2, settings = ?3, next_run_at = ?4 WHERE id = ?1",
+        let changed = self.c().execute(
+            "UPDATE accounts SET label=?4,settings=?5,next_run_at=?6,revision=revision+1
+             WHERE id=?1 AND user_id=?2 AND revision=?3",
             params![
-                id,
+                a.id,
+                a.user_id,
+                a.revision,
                 label,
                 serde_json::to_string(settings)?,
-                next_run_at as i64
+                next as i64
             ],
         )?;
+        anyhow::ensure!(changed == 1, "account changed");
         Ok(())
     }
 
     pub fn update_account_state(
         &self,
-        id: i64,
+        a: &Account,
         state: &AccountState,
-        next_run_at: Option<u64>,
+        next: Option<u64>,
     ) -> Result<()> {
-        let c = self.c();
-        c.execute(
-            "UPDATE accounts SET state = ?2 WHERE id = ?1",
-            params![id, serde_json::to_string(state)?],
+        let changed = self.c().execute(
+            "UPDATE accounts SET state=?4,next_run_at=coalesce(?5,next_run_at),revision=revision+1
+             WHERE id=?1 AND user_id=?2 AND revision=?3",
+            params![
+                a.id,
+                a.user_id,
+                a.revision,
+                serde_json::to_string(state)?,
+                next.map(|v| v as i64)
+            ],
         )?;
-        if let Some(n) = next_run_at {
-            c.execute(
-                "UPDATE accounts SET next_run_at = ?2 WHERE id = ?1",
-                params![id, n as i64],
-            )?;
-        }
+        anyhow::ensure!(changed == 1, "account changed");
         Ok(())
     }
 
-    pub fn replace_account_key(&self, id: i64, nsec_enc: &[u8]) -> Result<()> {
+    // Re-encryption preserves the signer identity and the policy revision.
+    pub fn reseal(&self, a: &Account, blob: &[u8]) -> Result<()> {
         self.c().execute(
-            "UPDATE accounts SET nsec_enc = ?2 WHERE id = ?1",
-            params![id, nsec_enc],
+            "UPDATE accounts SET nsec_enc=?1 WHERE id=?2 AND revision=?3 AND nsec_enc=?4",
+            params![blob, a.id, a.revision, a.nsec_enc],
         )?;
         Ok(())
     }
 
-    pub fn delete_account(&self, id: i64) -> Result<()> {
-        self.c()
-            .execute("DELETE FROM accounts WHERE id = ?1", [id])?;
+    pub fn replace_account_key(&self, a: &Account, blob: &[u8]) -> Result<()> {
+        let changed = self.c().execute(
+            "UPDATE accounts SET nsec_enc=?4,revision=revision+1
+             WHERE id=?1 AND user_id=?2 AND revision=?3 AND pubkey=?5",
+            params![a.id, a.user_id, a.revision, blob, a.pubkey],
+        )?;
+        anyhow::ensure!(changed == 1, "account changed");
+        Ok(())
+    }
+
+    pub fn delete_account(&self, a: &Account) -> Result<()> {
+        anyhow::ensure!(
+            self.c().execute(
+                "DELETE FROM accounts WHERE id=?1 AND user_id=?2 AND revision=?3",
+                params![a.id, a.user_id, a.revision]
+            )? == 1,
+            "account changed"
+        );
+        Ok(())
+    }
+
+    pub fn verify_vault(&self, fp: &str, protected: bool, allow_plain: bool) -> Result<()> {
+        let c = self.c();
+        let tx = c.unchecked_transaction()?;
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT value FROM kv WHERE key='vault_fingerprint'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        anyhow::ensure!(
+            stored.as_deref().is_none_or(|v| v == fp),
+            "master.key does not match database"
+        );
+        let was_protected: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv WHERE key='vault_protected' AND value='1')",
+            [],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(
+            protected || !was_protected || allow_plain,
+            "master.key protection downgrade refused"
+        );
+        tx.execute(
+            "INSERT OR REPLACE INTO kv(key,value) VALUES ('vault_fingerprint',?1),('vault_protected',?2)",
+            params![fp,if protected{"1"}else{"0"}],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -549,7 +637,7 @@ mod tests {
             .create_user("a", "h", true, false, true)
             .unwrap()
             .unwrap();
-        db.create_session("tok", uid).unwrap();
+        db.create_session("tok", uid, "h").unwrap();
         assert_eq!(db.session_user("tok").unwrap().unwrap().id, uid);
         let id = db
             .create_account(uid, "me", "ab", b"x", &AccountSettings::default())
@@ -557,6 +645,8 @@ mod tests {
         assert_eq!(db.due_accounts(now()).unwrap(), vec![id]);
         db.log(Some(id), "info", "hello");
         assert_eq!(db.activity(Some(&[id]), 10).unwrap().len(), 1);
+        assert!(db.delete_user(uid).is_err());
+        db.create_user("b", "h", true, false, false).unwrap();
         db.delete_user(uid).unwrap();
         assert!(db.session_user("tok").unwrap().is_none());
         assert!(db.account(id).unwrap().is_none(), "cascade");
@@ -572,5 +662,63 @@ mod tests {
             db.activity(None, 10_000).unwrap().len() as i64,
             ACTIVITY_KEEP
         );
+    }
+
+    #[test]
+    fn migrate_existing_ids_and_reject_stale_writes() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch("INSERT INTO users VALUES(7,'alice','h',1,0,0);INSERT INTO accounts VALUES(42,7,'a','pk',X'01','{}','{}',0,0);").unwrap();
+        let db = Db::init(c).unwrap();
+        let a = db.account(42).unwrap().unwrap();
+        assert_eq!(a.revision, 0);
+        db.update_account_settings(&a, "edited", &a.settings, 1)
+            .unwrap();
+        assert!(db.update_account_state(&a, &a.state, None).is_err());
+        assert!(db.delete_account(&a).is_err());
+        let a = db.account(42).unwrap().unwrap();
+        db.delete_account(&a).unwrap();
+        let id = db
+            .create_account(7, "new", "pk2", b"key", &a.settings)
+            .unwrap();
+        assert!(id > 42);
+        assert!(db.replace_account_key(&a, b"bad").is_err());
+        assert!(db.set_admin(7, false).is_err());
+        let user = db
+            .create_user("bob", "h", false, false, false)
+            .unwrap()
+            .unwrap();
+        db.delete_user(user).unwrap();
+        assert!(
+            db.create_user("charlie", "h", false, false, false)
+                .unwrap()
+                .unwrap()
+                > user
+        );
+    }
+
+    #[test]
+    fn stale_credentials_cannot_create_sessions_or_reset_passwords() {
+        let db = Db::memory().unwrap();
+        let id = db
+            .create_user("alice", "old", true, false, true)
+            .unwrap()
+            .unwrap();
+        let old = db.user(id).unwrap().unwrap();
+        db.create_session("session", id, "old").unwrap();
+        db.set_password(&old, "new", true, None).unwrap();
+        assert!(db.session_user("session").unwrap().is_none());
+        assert!(db.create_session("stale", id, "old").is_err());
+        assert!(db.set_password(&old, "stale", false, None).is_err());
+    }
+
+    #[test]
+    fn mismatched_key_cannot_change_protection() {
+        let db = Db::memory().unwrap();
+        db.verify_vault("a", false, false).unwrap();
+        assert!(db.verify_vault("b", true, false).is_err());
+        assert_eq!(db.kv_get("vault_protected").unwrap().as_deref(), Some("0"));
+        db.verify_vault("a", true, false).unwrap();
+        assert!(db.verify_vault("a", false, false).is_err());
     }
 }

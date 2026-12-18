@@ -48,7 +48,7 @@ export function DiscoveryPage({ admin }: { admin: boolean }) {
             {d?.last_discovery
               ? `Sampled ${d.sampled_relay_lists.toLocaleString()} relay lists and ${d.sampled_blossom_lists.toLocaleString()} Blossom lists ${ago(d.last_discovery)}${
                   d.sample_mode === 'trusted'
-                    ? ` from people your accounts follow (${d.trusted_authors.toLocaleString()} accounts)`
+                    ? ` from admin accounts and their follows (${d.trusted_authors.toLocaleString()} accounts)`
                     : d.sample_mode === 'public'
                       ? ' from the public sample'
                       : ''

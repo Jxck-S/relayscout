@@ -9,13 +9,12 @@ Those events on Nostr are the source of truth; relayscout only writes them.
 1. **Sample** (every `discovery_hours`, default 24) from the seeds (default:
    purplepag.es, user.kindpag.es, indexer.coracle.social, directory.yabu.me,
    profiles.nostr1.com) and the 3 most used relays found last time:
-   - **Trusted** (default): the kind 10002 and 10063 lists of the managed
-     accounts and everyone they follow. Anyone can publish lists from
-     thousands of fresh keys to make a relay look popular; people you follow
-     are much harder to fake.
-   - **Public** (fallback while fewer than `min_trusted_authors` followed
-     people have lists): recent lists of anyone, paging past relays'
-     ~500-event cap.
+   - **Trusted** uses accounts owned by administrators and their direct
+     follows. If fewer than `min_trusted_authors` relay lists arrive, or
+     either candidate pool is empty, the previous sample stays in use.
+   - **Public** requires an explicit administrator setting. It pages through
+     recent events, overlaps timestamp boundaries and rejects incomplete
+     samples when resource limits are hit. Fake accounts can influence it.
 
    Keep each author's newest list and count write relays and Blossom servers
    per person. One-relay lists (bridges, app-generated accounts) don't count.
@@ -24,7 +23,8 @@ Those events on Nostr are the source of truth; relayscout only writes them.
 2. **Probe** (popular ones every `probe_hours`, default 6; an account's own
    entries on each of its runs): relays get NIP-11 (payment, auth, restricted
    writes rule them out) and a timed REQ; Blossom servers get `GET /` and a
-   BUD-06 `HEAD /upload` preflight (402 / 401 / 403 rule them out). Only
+   BUD-06 `HEAD /upload` preflight. Automatic candidates need a readable
+   NIP-11 policy or a confirmed HTTP 200 upload preflight, respectively. Only
    public internet addresses are contacted (names are resolved and private,
    loopback and link-local answers refused), redirects aren't followed, and
    errors are reported coarsely.
@@ -37,7 +37,8 @@ Those events on Nostr are the source of truth; relayscout only writes them.
    7 days are left out.
 4. **Publish** when the list changed; resend the same signed event when it's
    older than `rebroadcast_after_days`. Sent to the new relays, the account's
-   current write relays and the seeds, with its profile (kind 0) as-is.
+   current write relays and the seeds. A successful send restarts the timer
+   for that signed event. Profile events are read only.
 
 ## Per-list options
 
@@ -53,7 +54,7 @@ Those events on Nostr are the source of truth; relayscout only writes them.
 ## Safety checks
 
 - Never publishes an empty list.
-- If no relay answered when reading the current lists, nothing changes.
+- Require a completed subscription and confirm the observed list versions again before sending.
 - If a list seen before now reads as missing or older, that list is skipped
   this run (a bad read, not a real change).
 - Indexer (seed) relays are never put in a published relay list.
@@ -105,9 +106,10 @@ Blossom probes sign with a throwaway key, never an account's.
 - Username and password login (Argon2), HttpOnly SameSite=Strict session
   cookie, a custom header required on every change (blocks cross-site forms).
 - The first admin needs a one-time setup token from the server log.
-- The dashboard answers only to IP addresses, localhost and
-  `RELAYSCOUT_ALLOWED_HOSTS` (blocks DNS rebinding).
-- Login attempts are rate-limited per client; password hashing runs a few at
+- With secure cookies off only loopback hostnames and addresses are accepted.
+  An explicit `RELAYSCOUT_ALLOWED_HOSTS` list replaces the default hosts.
+  Unsafe browser requests must match the expected origin when supplied.
+- Login attempts are rate-limited per client and account; password hashing runs a few at
   a time; request bodies are capped at 64 KB.
 - Limits: 50 entries per list, 25 accounts per non-admin user.
 - Users only see their own accounts; admins see everything.

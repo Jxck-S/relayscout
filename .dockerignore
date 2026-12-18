@@ -5,3 +5,7 @@ master.key
 .git
 web/node_modules
 web/dist
+
+# Local vault secrets
+passphrase
+.env

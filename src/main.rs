@@ -41,8 +41,7 @@ struct Cli {
     /// from the last X-Forwarded-For entry.
     #[arg(long, env = "RELAYSCOUT_TRUST_PROXY")]
     trust_proxy: bool,
-    /// Host names the UI may be reached by, comma separated (IP addresses
-    /// and localhost always work). Requests for other names are refused.
+    /// Explicit dashboard host allowlist. Defaults to localhost and IP literals.
     #[arg(long, env = "RELAYSCOUT_ALLOWED_HOSTS", value_delimiter = ',')]
     allowed_hosts: Vec<String>,
     #[command(subcommand)]
@@ -64,11 +63,11 @@ enum Command {
 fn main() -> Result<()> {
     // Before any thread exists: read the passphrase and scrub it from the
     // environment.
-    crypto::take_passphrase_env();
+    let secrets = crypto::take_secrets()?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run())
+        .block_on(run(secrets))
 }
 
 /// Make the data dir private (0700) and keep new files in it private too.
@@ -90,7 +89,7 @@ fn private_data_dir(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-async fn run() -> Result<()> {
+async fn run(secrets: crypto::Secrets) -> Result<()> {
     // reqwest links rustls with aws-lc-rs and the relay websockets link it with
     // ring, so rustls can't pick a provider on its own and panics on first TLS
     // use. Choose one for the whole process (aws-lc-rs: reqwest's default).
@@ -143,13 +142,13 @@ async fn run() -> Result<()> {
                 anyhow::bail!("no user named {username}");
             };
             let pw = crypto::random_password();
-            db.set_password(u.id, &crypto::hash_password(&pw)?, true)?;
-            db.delete_user_sessions(u.id, None)?;
+            db.set_password(&u, &crypto::hash_password(&pw)?, true, None)?;
             println!("new temporary password for {}: {pw}", u.username);
             Ok(())
         }
         Command::CheckSeeds => {
-            let vault = Arc::new(crypto::Vault::load(&cli.data_dir)?);
+            drop(secrets);
+            let vault = Arc::new(crypto::Vault::locked(cli.data_dir.join("master.key")));
             let keeper = keeper::Keeper::new(db.clone(), vault)?;
             keeper.check_seeds(&db.settings()?).await;
             let alive = keeper
@@ -166,7 +165,18 @@ async fn run() -> Result<()> {
             Ok(())
         }
         Command::Run => {
-            let vault = Arc::new(crypto::Vault::load(&cli.data_dir)?);
+            let instance = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(cli.data_dir.join("worker.lock"))?;
+            instance
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("cannot acquire exclusive worker lock"))?;
+            let existing =
+                db.kv_get("vault_fingerprint")?.is_some() || !db.accounts(None)?.is_empty();
+            let vault = Arc::new(crypto::Vault::load(&cli.data_dir, secrets, existing)?);
             let keeper = Arc::new(keeper::Keeper::new(db.clone(), vault)?);
             keeper.check_vault_fingerprint()?;
             let opts = web::Options {

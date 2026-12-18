@@ -47,7 +47,7 @@ pub struct Options {
     /// Use the last X-Forwarded-For entry as the client address (behind a
     /// reverse proxy that sets it).
     pub trust_proxy: bool,
-    /// Host names (besides IP literals and localhost) the UI may be reached
+    /// Explicit hosts the UI may be reached
     /// by. Anything else is refused, which stops DNS rebinding.
     pub allowed_hosts: Vec<String>,
 }
@@ -60,6 +60,7 @@ pub struct App {
     /// Failed logins per client address, and per address + username.
     login_ip: Arc<Throttle>,
     login_user: Arc<Throttle>,
+    login_account: Arc<Throttle>,
     /// Wrong current passwords per user.
     password_change: Arc<Throttle>,
     /// Wrong vault passphrases (admins only, separate from logins).
@@ -83,6 +84,7 @@ impl App {
             opts: Arc::new(opts),
             login_ip: Arc::new(Throttle::new(30, WINDOW)),
             login_user: Arc::new(Throttle::new(5, WINDOW)),
+            login_account: Arc::new(Throttle::new(30, WINDOW)),
             password_change: Arc::new(Throttle::new(5, WINDOW)),
             unlock_fails: Arc::new(Throttle::new(10, WINDOW)),
             unlocking: Default::default(),
@@ -253,7 +255,7 @@ pub fn router(app: App) -> Router {
         )
         .route("/users/{id}/reset-password", post(reset_password))
         .fallback(|| async { err(StatusCode::NOT_FOUND, "no such endpoint") })
-        .layer(middleware::from_fn(csrf_guard))
+        .layer(middleware::from_fn_with_state(app.clone(), csrf_guard))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY));
     Router::new()
         .nest("/api", api)
@@ -274,7 +276,7 @@ pub async fn serve(bind: &str, app: App) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn csrf_guard(req: Request, next: Next) -> Response {
+async fn csrf_guard(State(app): State<App>, req: Request, next: Next) -> Response {
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if !safe
         && req
@@ -284,6 +286,27 @@ async fn csrf_guard(req: Request, next: Next) -> Response {
             != Some("1")
     {
         return err(StatusCode::FORBIDDEN, "missing X-Relayscout header").into_response();
+    }
+    if !safe {
+        let h = req.headers();
+        let scheme = if app.opts.secure_cookies {
+            "https"
+        } else {
+            "http"
+        };
+        let host = h
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let expected = format!("{scheme}://{host}");
+        if h.get("sec-fetch-site")
+            .is_some_and(|v| v != "same-origin" && v != "none")
+            || h.get_all(header::ORIGIN)
+                .iter()
+                .any(|v| !v.as_bytes().eq_ignore_ascii_case(expected.as_bytes()))
+        {
+            return err(StatusCode::FORBIDDEN, "cross-origin request").into_response();
+        }
     }
     let mut resp = next.run(req).await;
     // API answers can hold temporary passwords and settings: never cache.
@@ -295,40 +318,45 @@ async fn csrf_guard(req: Request, next: Next) -> Response {
 /// Refuse requests addressed to unexpected host names. A malicious page can
 /// point its own domain at 127.0.0.1 (DNS rebinding) and talk to a local
 /// instance as same-origin; it can't make the browser send our Host header.
-/// IP literals and localhost are always fine; other names must be listed in
-/// RELAYSCOUT_ALLOWED_HOSTS.
+/// An explicit allowlist replaces the IP and localhost defaults.
 async fn host_guard(State(app): State<App>, req: Request, next: Next) -> Response {
-    if let Some(host) = req
-        .headers()
-        .get(header::HOST)
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    let Some(host) = hosts
+        .next()
         .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<axum::http::uri::Authority>().ok())
+    else {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    };
+    let name = host.host().trim_matches(['[', ']']).to_ascii_lowercase();
+    let allowed = if app.opts.allowed_hosts.is_empty() {
+        name == "localhost" || name.parse::<std::net::IpAddr>().is_ok()
+    } else {
+        app.opts.allowed_hosts.contains(&name)
+    };
+    if !app.opts.secure_cookies
+        && name != "localhost"
+        && !name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
     {
-        let name = host_without_port(host).to_ascii_lowercase();
-        let ok = name.parse::<std::net::IpAddr>().is_ok()
-            || name == "localhost"
-            || app.opts.allowed_hosts.iter().any(|h| h == &name);
-        if !ok {
-            return (
-                StatusCode::MISDIRECTED_REQUEST,
-                format!(
-                    "relayscout: host {name:?} is not allowed. Add it to RELAYSCOUT_ALLOWED_HOSTS \
-                     (comma separated) to reach the UI by this name."
-                ),
-            )
-                .into_response();
-        }
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    if !allowed
+        || hosts.next().is_some()
+        || host.as_str().contains('@')
+        || host.as_str().ends_with(':')
+        || (host
+            .as_str()
+            .rsplit(']')
+            .next()
+            .is_some_and(|v| v.contains(':'))
+            && host.port_u16().is_none())
+        || req.uri().authority().is_some_and(|a| a != &host)
+    {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
     }
     next.run(req).await
-}
-
-fn host_without_port(host: &str) -> &str {
-    if let Some(rest) = host.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest);
-    }
-    match host.rsplit_once(':') {
-        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h,
-        _ => host,
-    }
 }
 
 async fn security_headers(req: Request, next: Next) -> Response {
@@ -401,9 +429,9 @@ fn session_cookie(app: &App, token: String) -> Cookie<'static> {
         .build()
 }
 
-fn start_session(app: &App, jar: CookieJar, user_id: i64) -> ApiResult<CookieJar> {
+fn start_session(app: &App, jar: CookieJar, user_id: i64, verified: &str) -> ApiResult<CookieJar> {
     let (token, hash) = crypto::new_token();
-    app.db.create_session(&hash, user_id)?;
+    app.db.create_session(&hash, user_id, verified)?;
     Ok(jar.add(session_cookie(app, token)))
 }
 
@@ -503,12 +531,14 @@ async fn setup(
     }
     let username = check_username(&c.username)?;
     check_password(&c.password)?;
-    let expected = app
+    use subtle::ConstantTimeEq;
+    let valid = app
         .setup_token
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if expected.as_deref() != Some(c.token.trim()) {
+        .as_ref()
+        .is_some_and(|token| bool::from(token.as_bytes().ct_eq(c.token.trim().as_bytes())));
+    if !valid {
         app.login_ip.fail(&ip_key);
         return Err(err(
             StatusCode::FORBIDDEN,
@@ -522,8 +552,11 @@ async fn setup(
     };
     *app.setup_token.lock().unwrap_or_else(|e| e.into_inner()) = None;
     tracing::info!("admin account {username} created");
-    let jar = start_session(&app, jar, id)?;
-    let user = app.db.user(id)?.expect("just created");
+    let jar = start_session(&app, jar, id, &hash)?;
+    let user = app
+        .db
+        .user(id)?
+        .ok_or_else(|| err(StatusCode::CONFLICT, "record changed"))?;
     Ok((jar, Json(user_json(&user))))
 }
 
@@ -534,44 +567,43 @@ async fn login(
     Json(c): Json<Credentials>,
 ) -> ApiResult<(CookieJar, Json<Value>)> {
     let name = c.username.trim().to_ascii_lowercase();
-    // Throttle per client address, and per address + username: someone
-    // guessing elsewhere can't lock a user out of their own logins.
+    // Reserve before hashing, including an aggregate budget across addresses.
     let ip_key = format!("ip:{ip}");
     let user_key = format!("{ip}|{name}");
-    if app.login_ip.blocked(&ip_key) || app.login_user.blocked(&user_key) {
+    if !app.login_ip.reserve(&ip_key)
+        || (valid_username(&name)
+            && (!app.login_user.reserve(&user_key) || !app.login_account.reserve(&name)))
+    {
         return Err(err(
             StatusCode::TOO_MANY_REQUESTS,
             "too many failed logins, try again in 15 minutes",
         ));
     }
-    let wrong = || {
-        app.login_ip.fail(&ip_key);
-        if valid_username(&name) {
-            app.login_user.fail(&user_key);
-        }
-        err(StatusCode::UNAUTHORIZED, "wrong username or password")
-    };
-    // A name that can't exist is refused without hashing.
+    let wrong = || err(StatusCode::UNAUTHORIZED, "wrong username or password");
     if !valid_username(&name) || c.password.len() > 512 {
         return Err(wrong());
     }
     let user = app.db.user_by_name(&name)?;
     // Verify against a dummy hash for unknown users so timing doesn't tell.
     static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let hash = match &user {
-        Some(u) => u.password_hash.clone(),
-        None => DUMMY
-            .get_or_init(|| crypto::hash_password("not-a-real-password").unwrap_or_default())
-            .clone(),
-    };
+    let hash = user.as_ref().map(|u| u.password_hash.clone());
     let pw = zeroize::Zeroizing::new(c.password);
     let ok = app
-        .hashing(move || crypto::verify_password(&pw, &hash))
+        .hashing(move || {
+            let stored = hash.as_ref().unwrap_or_else(|| {
+                DUMMY.get_or_init(|| {
+                    crypto::hash_password("not-a-real-password").unwrap_or_default()
+                })
+            });
+            crypto::verify_password(&pw, stored)
+        })
         .await?;
     match user {
         Some(u) if ok => {
-            app.login_user.clear(&user_key);
-            let jar = start_session(&app, jar, u.id)?;
+            app.login_ip.refund(&ip_key);
+            app.login_account.refund(&name);
+            app.login_user.refund(&user_key);
+            let jar = start_session(&app, jar, u.id, &u.password_hash)?;
             Ok((jar, Json(user_json(&u))))
         }
         _ => Err(wrong()),
@@ -607,7 +639,7 @@ async fn change_password(
     Json(p): Json<PasswordChange>,
 ) -> ApiResult<Json<Value>> {
     let key = format!("user:{}", u.id);
-    if app.password_change.blocked(&key) {
+    if !app.password_change.reserve(&key) {
         return Err(err(
             StatusCode::TOO_MANY_REQUESTS,
             "too many wrong passwords, try again in 15 minutes",
@@ -630,17 +662,19 @@ async fn change_password(
         })
         .await??;
     let Some(hash) = hashed else {
-        app.password_change.fail(&key);
         return Err(err(StatusCode::BAD_REQUEST, "current password is wrong"));
     };
     app.password_change.clear(&key);
-    app.db.set_password(u.id, &hash, false)?;
+
     // Sign out other sessions.
     let keep = jar
         .get(app.cookie_name())
         .map(|c| crypto::token_hash(c.value()));
-    app.db.delete_user_sessions(u.id, keep.as_deref())?;
-    let u = app.db.user(u.id)?.expect("exists");
+    app.db.set_password(&u, &hash, false, keep.as_deref())?;
+    let u = app
+        .db
+        .user(u.id)?
+        .ok_or_else(|| err(StatusCode::CONFLICT, "record changed"))?;
     Ok(Json(user_json(&u)))
 }
 
@@ -760,7 +794,14 @@ async fn get_account(
 #[derive(Deserialize)]
 struct NewAccount {
     label: String,
-    nsec: String,
+    #[serde(deserialize_with = "secret_string")]
+    nsec: zeroize::Zeroizing<String>,
+}
+
+fn secret_string<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<zeroize::Zeroizing<String>, D::Error> {
+    String::deserialize(d).map(zeroize::Zeroizing::new)
 }
 
 fn parse_key(s: &str) -> ApiResult<Keys> {
@@ -807,7 +848,7 @@ async fn create_account(
             format!("at most {MAX_ACCOUNTS_PER_USER} accounts per user"),
         ));
     }
-    let raw = zeroize::Zeroizing::new(n.nsec);
+    let raw = n.nsec;
     let keys = parse_key(&raw)?;
     let pk = keys.public_key().to_hex();
     if app.db.account_by_pubkey(&pk)?.is_some() {
@@ -830,7 +871,10 @@ async fn create_account(
     // First look right away (a dry run: publishing starts off).
     let ids = app.keeper.enqueue(&[id]);
     spawn_run(&app, ids, RunKind::Scheduled);
-    let a = app.db.account(id)?.expect("just created");
+    let a = app
+        .db
+        .account(id)?
+        .ok_or_else(|| err(StatusCode::CONFLICT, "record changed"))?;
     Ok((
         StatusCode::CREATED,
         Json(account_json(&app, &a, Some(&u.username))),
@@ -869,7 +913,7 @@ async fn update_account(
         a.next_run_at
     };
     app.db
-        .update_account_settings(id, &label, &settings, next)?;
+        .update_account_settings(&a, &label, &settings, next)?;
     if settings.publish != a.settings.publish {
         app.db.log(
             Some(id),
@@ -881,7 +925,10 @@ async fn update_account(
             ),
         );
     }
-    let a = app.db.account(id)?.expect("exists");
+    let a = app
+        .db
+        .account(id)?
+        .ok_or_else(|| err(StatusCode::CONFLICT, "record changed"))?;
     let names = owner_names(&app)?;
     Ok(Json(account_json(
         &app,
@@ -892,7 +939,8 @@ async fn update_account(
 
 #[derive(Deserialize)]
 struct KeyReplace {
-    nsec: String,
+    #[serde(deserialize_with = "secret_string")]
+    nsec: zeroize::Zeroizing<String>,
 }
 
 /// Re-enter the key (same pubkey), e.g. after the master key was lost.
@@ -904,7 +952,7 @@ async fn replace_key(
 ) -> ApiResult<StatusCode> {
     let a = owned(&app, &u, id)?;
     require_unlocked(&app)?;
-    let raw = zeroize::Zeroizing::new(k.nsec);
+    let raw = k.nsec;
     let keys = parse_key(&raw)?;
     if keys.public_key().to_hex() != a.pubkey {
         return Err(err(
@@ -918,7 +966,7 @@ async fn replace_key(
             .map_err(|e| anyhow::anyhow!("{e}"))?,
     );
     app.db
-        .replace_account_key(id, &app.keeper.vault().seal(&nsec, &a.pubkey)?)?;
+        .replace_account_key(&a, &app.keeper.vault().seal(&nsec, &a.pubkey)?)?;
     app.db.log(
         Some(id),
         "info",
@@ -933,7 +981,7 @@ async fn delete_account(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     let a = owned(&app, &u, id)?;
-    app.db.delete_account(a.id)?;
+    app.db.delete_account(&a)?;
     app.db.log(
         None,
         "info",
@@ -1021,7 +1069,8 @@ async fn global_activity(
 
 #[derive(Deserialize)]
 struct Unlock {
-    passphrase: String,
+    #[serde(deserialize_with = "secret_string")]
+    passphrase: zeroize::Zeroizing<String>,
 }
 
 async fn unlock_vault(
@@ -1047,12 +1096,9 @@ async fn unlock_vault(
         ));
     }
     let keeper = app.keeper.clone();
-    let pass = zeroize::Zeroizing::new(b.passphrase);
+    let pass = b.passphrase;
     let res = app
-        .hashing(move || {
-            keeper.vault().unlock(&pass)?;
-            keeper.check_vault_fingerprint()
-        })
+        .hashing(move || keeper.vault().unlock(&pass, |v| keeper.verify_vault(v)))
         .await?;
     match res {
         Ok(()) => {
@@ -1248,7 +1294,10 @@ async fn create_user(
         "info",
         &format!("{} created user {username}", admin.username),
     );
-    let u = app.db.user(id)?.expect("just created");
+    let u = app
+        .db
+        .user(id)?
+        .ok_or_else(|| err(StatusCode::CONFLICT, "record changed"))?;
     let mut v = user_json(&u);
     v["temporary_password"] = json!(password);
     Ok((StatusCode::CREATED, Json(v)))
@@ -1288,7 +1337,10 @@ async fn update_user(
             ),
         );
     }
-    let u = app.db.user(id)?.expect("exists");
+    let u = app
+        .db
+        .user(id)?
+        .ok_or_else(|| err(StatusCode::CONFLICT, "record changed"))?;
     Ok(Json(user_json(&u)))
 }
 
@@ -1328,8 +1380,7 @@ async fn reset_password(
     let password = crypto::random_password();
     let pw = password.clone();
     let hash = app.hashing(move || crypto::hash_password(&pw)).await??;
-    app.db.set_password(id, &hash, true)?;
-    app.db.delete_user_sessions(id, None)?;
+    app.db.set_password(&u, &hash, true, None)?;
     app.db.log(
         None,
         "info",
@@ -1349,7 +1400,12 @@ mod tests {
         Options {
             secure_cookies: false,
             trust_proxy: false,
-            allowed_hosts: vec!["relayscout.example.org".into()],
+            allowed_hosts: vec![
+                "relayscout.example.org".into(),
+                "localhost".into(),
+                "::1".into(),
+                "127.0.0.1".into(),
+            ],
         }
     }
 
@@ -1380,6 +1436,7 @@ mod tests {
 
     fn post(path: &str, body: Value, cookie: Option<&str>) -> HttpRequest<Body> {
         let mut b = HttpRequest::post(path)
+            .header("host", "localhost")
             .header("content-type", "application/json")
             .header("x-relayscout", "1");
         if let Some(c) = cookie {
@@ -1432,6 +1489,7 @@ mod tests {
             .clone()
             .oneshot(
                 HttpRequest::post("/api/users")
+                    .header("host", "localhost")
                     .header("content-type", "application/json")
                     .header("cookie", &admin_cookie)
                     .body(Body::from(json!({"username": "bob"}).to_string()))
@@ -1475,6 +1533,7 @@ mod tests {
             .clone()
             .oneshot(
                 HttpRequest::get("/api/accounts")
+                    .header("host", "localhost")
                     .header("cookie", &bob)
                     .body(Body::empty())
                     .unwrap(),
@@ -1499,6 +1558,7 @@ mod tests {
             .clone()
             .oneshot(
                 HttpRequest::get("/api/settings")
+                    .header("host", "localhost")
                     .header("cookie", &bob)
                     .body(Body::empty())
                     .unwrap(),
@@ -1516,6 +1576,7 @@ mod tests {
             .clone()
             .oneshot(
                 HttpRequest::get(format!("/api/accounts/{acct}"))
+                    .header("host", "localhost")
                     .header("cookie", &bob)
                     .body(Body::empty())
                     .unwrap(),
@@ -1538,6 +1599,7 @@ mod tests {
         let resp = r
             .oneshot(
                 HttpRequest::get("/api/accounts")
+                    .header("host", "localhost")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1611,6 +1673,7 @@ mod tests {
         let resp = r
             .oneshot(
                 HttpRequest::get("/api/status")
+                    .header("host", "localhost")
                     .header("cookie", &c)
                     .body(Body::empty())
                     .unwrap(),
@@ -1682,7 +1745,7 @@ mod tests {
             ("127.0.0.1:8787", true),
             ("localhost:8787", true),
             ("[::1]:8787", true),
-            ("relayscout.example.org", true),
+            ("relayscout.example.org", false),
             ("evil.example.com", false),
         ] {
             let resp = r
@@ -1708,7 +1771,12 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let resp = r
-            .oneshot(HttpRequest::get("/api/setup").body(Body::empty()).unwrap())
+            .oneshot(
+                HttpRequest::get("/api/setup")
+                    .header("host", "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
@@ -1745,6 +1813,7 @@ mod tests {
         let resp = r
             .oneshot(
                 HttpRequest::patch(format!("/api/accounts/{id}"))
+                    .header("host", "localhost")
                     .header("content-type", "application/json")
                     .header("x-relayscout", "1")
                     .header("cookie", &c)
@@ -1754,5 +1823,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn reject_cross_origin_and_missing_or_unlisted_host() {
+        let a = app();
+        let r = router(a);
+        for (key, value) in [
+            ("origin", "http://evil.example"),
+            ("sec-fetch-site", "same-site"),
+            ("origin", "https://localhost"),
+        ] {
+            let mut req = post("/api/login", json!({}), None);
+            req.headers_mut()
+                .insert(key, HeaderValue::from_static(value));
+            assert_eq!(
+                r.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        for request in [
+            HttpRequest::get("/api/setup"),
+            HttpRequest::get("/api/setup").header("host", "127.0.0.2"),
+        ] {
+            assert_eq!(
+                r.clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::MISDIRECTED_REQUEST
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn secure_cookie_and_exact_origin() {
+        let mut a = app();
+        Arc::make_mut(&mut a.opts).secure_cookies = true;
+        let cookie = session_cookie(&a, "test".into());
+        assert_eq!(cookie.secure(), Some(true));
+        assert_eq!(cookie.http_only(), Some(true));
+        assert_eq!(cookie.same_site(), Some(SameSite::Strict));
+        let mut req = post("/api/logout", json!({}), None);
+        req.headers_mut()
+            .insert("host", HeaderValue::from_static("relayscout.example.org"));
+        req.headers_mut().insert(
+            "origin",
+            HeaderValue::from_static("https://relayscout.example.org"),
+        );
+        assert_eq!(
+            router(a).oneshot(req).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
     }
 }

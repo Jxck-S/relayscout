@@ -84,11 +84,18 @@ impl Current {
 
 impl Keeper {
     pub fn new(db: Arc<Db>, vault: Arc<Vault>) -> Result<Self> {
-        let state = db.load_state()?;
+        let mut state = db.load_state()?;
+        if state.discovery_version != 1 {
+            state = State {
+                discovery_version: 1,
+                ..Default::default()
+            };
+        }
         let http = reqwest::Client::builder()
             .user_agent(concat!("relayscout/", env!("CARGO_PKG_VERSION")))
             // Only public addresses, checked after DNS (see `guard`), and no
             // redirects: a relay could otherwise bounce us anywhere.
+            .no_proxy()
             .dns_resolver(crate::guard::PublicResolver)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
@@ -110,41 +117,29 @@ impl Keeper {
 
     /// Make sure the unlocked master key is the one the database was set up
     /// with (recorded on first use), and that a key file once protected by a
-    /// passphrase hasn't been swapped for a plain one. On a mismatch the vault
-    /// is locked again: sealing new keys under a stranger's master key would
-    /// hand them over.
+    /// passphrase has not been swapped for a plain one. Run before serving requests.
     pub fn check_vault_fingerprint(&self) -> anyhow::Result<()> {
-        let Some(fp) = self.vault.fingerprint() else {
+        self.verify_vault(&self.vault)
+    }
+
+    pub fn verify_vault(&self, v: &Vault) -> Result<()> {
+        let Some(fp) = v.fingerprint() else {
             return Ok(());
         };
-        if self.vault.is_protected() {
-            self.db.kv_set("vault_protected", "1")?;
-        } else if self.db.kv_get("vault_protected")?.as_deref() == Some("1") {
-            if std::env::var("RELAYSCOUT_ALLOW_UNPROTECTED_KEY").as_deref() == Ok("1") {
-                tracing::warn!("accepting a plain master.key (RELAYSCOUT_ALLOW_UNPROTECTED_KEY)");
-                self.db.kv_set("vault_protected", "0")?;
-                return self.check_vault_fingerprint();
-            }
-            self.vault.lock();
-            anyhow::bail!(
-                "master.key was passphrase-protected before but is now plain. If you \
-                 replaced it on purpose, set RELAYSCOUT_ALLOW_UNPROTECTED_KEY=1 once \
-                 (or protect it with `relayscout set-passphrase`)"
-            );
-        }
-        match self.db.kv_get("vault_fingerprint")? {
-            None => self.db.kv_set("vault_fingerprint", &fp)?,
-            Some(stored) if stored == fp => {}
-            Some(_) => {
-                self.vault.lock();
-                anyhow::bail!(
-                    "this master key is not the one the database was set up with: \
-                     restore the original master.key (stored account keys can't be \
-                     opened otherwise)"
+        if self.db.kv_get("vault_fingerprint")?.is_none() {
+            for a in self.db.accounts(None)? {
+                let (secret, _) = v.open(&a.nsec_enc, &a.pubkey)?;
+                anyhow::ensure!(
+                    Keys::parse(secret.as_str())?.public_key().to_hex() == a.pubkey,
+                    "stored key mismatch"
                 );
             }
         }
-        Ok(())
+        self.db.verify_vault(
+            &fp,
+            v.is_protected(),
+            std::env::var("RELAYSCOUT_ALLOW_UNPROTECTED_KEY").as_deref() == Ok("1"),
+        )
     }
 
     pub fn busy_accounts(&self) -> BTreeSet<i64> {
@@ -220,9 +215,25 @@ impl Keeper {
     async fn run_inner(&self, ids: &[i64], kind: RunKind, force_discovery: bool) -> Result<()> {
         let _guard = self.work.lock().await;
         let settings = self.db.settings()?;
+        {
+            let mut state = self.state.write().await;
+            let mode = if settings.trusted_discovery {
+                "trusted"
+            } else {
+                "public"
+            };
+            if state.sample_mode.as_deref().is_some_and(|old| old != mode) {
+                *state = State {
+                    discovery_version: 1,
+                    ..Default::default()
+                };
+            }
+        }
 
         self.set_activity(Some("checking seed relays"));
-        self.check_seeds(&settings).await;
+        tokio::time::timeout(Duration::from_secs(120), self.check_seeds(&settings))
+            .await
+            .context("seed deadline exceeded")?;
 
         let mut full_probe = self.state.read().await.probe_due(settings.probe_hours);
         if force_discovery
@@ -233,72 +244,71 @@ impl Keeper {
                 .discovery_due(settings.discovery_hours)
         {
             self.set_activity(Some("discovering relays and Blossom servers"));
-            self.discover(&settings).await;
+            self.state.write().await.last_discovery_attempt = Some(state::now());
+            if tokio::time::timeout(Duration::from_secs(180), self.discover(&settings))
+                .await
+                .is_err()
+            {
+                self.db.log(
+                    None,
+                    "warn",
+                    "discovery deadline exceeded, keeping previous sample",
+                );
+            }
             full_probe = true;
         }
 
-        let mut accounts: Vec<(Account, Keys)> = Vec::new();
-        // While locked, accounts wait (their schedule is left as is) and run
-        // once an admin unlocks the vault.
-        let ids: &[i64] = if self.vault.is_locked() { &[] } else { ids };
-        for id in ids {
-            let Some(a) = self.db.account(*id)? else {
-                continue;
-            };
-            match self
-                .vault
-                .open(&a.nsec_enc, &a.pubkey)
-                .and_then(|(s, legacy)| {
-                    let k = Keys::parse(s.as_str()).context("parsing stored key")?;
-                    if legacy {
-                        // Reseal in the current (cascade) format.
-                        self.db
-                            .replace_account_key(a.id, &self.vault.seal(&s, &a.pubkey)?)?;
-                        tracing::info!("resealed the key of {} in the current format", a.label);
-                    }
-                    Ok(k)
-                }) {
-                Ok(k) => accounts.push((a, k)),
-                Err(e) => {
-                    self.db.log(Some(a.id), "error", &format!("{e:#}"));
-                    let next = (kind != RunKind::Preview).then(|| self.retry_at(&a));
-                    self.db.update_account_state(a.id, &a.state, next)?;
-                }
+        let mut accounts = Vec::new();
+        let mut currents = Vec::new();
+        if !self.vault.is_locked() {
+            for id in ids {
+                let Some(a) = self.db.account(*id)? else {
+                    continue;
+                };
+                self.set_activity_for(Some(&format!("reading lists of {}", a.label)), Some(a.id));
+                currents.push(
+                    self.read_current(&settings, &a, PublicKey::from_hex(&a.pubkey)?)
+                        .await,
+                );
+                accounts.push(a);
             }
         }
-
-        let mut currents = Vec::new();
-        for (a, keys) in &accounts {
-            self.set_activity_for(Some(&format!("reading lists of {}", a.label)), Some(a.id));
-            currents.push(self.read_current(&settings, a, keys.public_key()).await);
-        }
-
         let mut extra_relays = BTreeSet::new();
         let mut extra_blossom = BTreeSet::new();
-        for ((a, _), cur) in accounts.iter().zip(&currents) {
+        for (a, cur) in accounts.iter().zip(&currents) {
             extra_relays.extend(cur.relay_urls());
             extra_relays.extend(a.settings.relays.always.iter().cloned());
-            extra_relays.extend(a.settings.relays.starter.iter().cloned());
+            if cur.relay_event.is_none() {
+                extra_relays.extend(a.settings.relays.starter.iter().cloned());
+            }
             extra_blossom.extend(cur.blossom.iter().cloned());
             extra_blossom.extend(a.settings.blossom.always.iter().cloned());
-            extra_blossom.extend(a.settings.blossom.starter.iter().cloned());
+            if cur.blossom_event.is_none() {
+                extra_blossom.extend(a.settings.blossom.starter.iter().cloned());
+            }
         }
         self.set_activity(Some("probing relays and Blossom servers"));
-        self.probe(
-            &settings,
-            extra_relays.into_iter().take(MAX_EXTRA_PROBES).collect(),
-            extra_blossom.into_iter().take(MAX_EXTRA_PROBES).collect(),
-            full_probe,
+        tokio::time::timeout(
+            Duration::from_secs(180),
+            self.probe(
+                &settings,
+                rotate(extra_relays, MAX_EXTRA_PROBES),
+                rotate(extra_blossom, MAX_EXTRA_PROBES),
+                full_probe,
+            ),
         )
-        .await;
+        .await
+        .context("probe deadline exceeded")?;
 
-        for ((a, keys), cur) in accounts.iter().zip(currents) {
+        for (a, cur) in accounts.iter().zip(currents) {
             self.set_activity_for(Some(&format!("updating {}", a.label)), Some(a.id));
-            match self.reconcile(&settings, a, keys, cur, kind).await {
+            match self.reconcile(&settings, a, cur, kind).await {
                 Ok(st) => {
                     let next = (kind != RunKind::Preview)
                         .then(|| state::now() + a.settings.interval_hours * 3600);
-                    self.db.update_account_state(a.id, &st, next)?;
+                    if let Err(e) = self.db.update_account_state(a, &st, next) {
+                        tracing::warn!("state update skipped: {e}");
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("account {}: {e:#}", a.label);
@@ -306,7 +316,9 @@ impl Keeper {
                     let mut st = a.state.clone();
                     st.last_message = Some(format!("error: {e:#}"));
                     let next = (kind != RunKind::Preview).then(|| self.retry_at(a));
-                    self.db.update_account_state(a.id, &st, next)?;
+                    if let Err(e) = self.db.update_account_state(a, &st, next) {
+                        tracing::warn!("state update skipped: {e}");
+                    }
                 }
             }
         }
@@ -408,32 +420,28 @@ impl Keeper {
         {
             let st = self.state.read().await;
             for u in top_n(&st.relay_popularity, EXTRA_SOURCES) {
-                if !seeds.contains(&u) {
+                if !seeds.contains(&u) && !Self::relay_excluded(s, &u) {
                     seeds.push(u);
                 }
             }
         }
         let timeout = Self::timeout(s) * 4;
-        self.state.write().await.last_discovery_attempt = Some(state::now());
 
-        // Trusted sample: the lists of people the managed accounts follow.
+        // Only administrator-owned accounts can contribute trust roots.
         // Fake accounts nobody follows can't move popularity.
         let mut trusted = None;
         if s.trusted_discovery {
             let authors = self.trusted_authors(&seeds, timeout).await;
             let (r, b) = self.lists_of(&seeds, &authors, timeout).await;
-            if r.len() >= s.min_trusted_authors {
-                trusted = Some((authors.len(), r, b));
-            } else {
-                let w = format!(
-                    "trusted discovery: only {} followed people have relay lists (need {}); \
-                     using the public sample, which fake accounts can skew",
-                    r.len(),
-                    s.min_trusted_authors
+            if r.len() < s.min_trusted_authors {
+                self.db.log(
+                    None,
+                    "warn",
+                    "insufficient trusted relay lists, keeping previous sample",
                 );
-                tracing::warn!("{w}");
-                self.db.log(None, "warn", &w);
+                return;
             }
+            trusted = Some((authors.len(), r, b));
         }
         let (mode, n_trusted, relay_lists, blossom_lists) = match trusted {
             Some((n, r, b)) => ("trusted", n, r, b),
@@ -476,6 +484,9 @@ impl Keeper {
                 continue;
             }
             for u in mine {
+                if relay_pop.len() >= 20000 {
+                    return;
+                }
                 if !Self::relay_excluded(s, &u) {
                     *relay_pop.entry(u).or_default() += 1;
                 }
@@ -486,6 +497,9 @@ impl Keeper {
         for ev in &blossom_lists {
             let mine: BTreeSet<String> = server_tags(ev).collect();
             for u in mine {
+                if blossom_pop.len() >= 20000 {
+                    return;
+                }
                 if !Self::blossom_excluded(s, &u) {
                     *blossom_pop.entry(u).or_default() += 1;
                 }
@@ -502,9 +516,9 @@ impl Keeper {
         tracing::info!("{msg}");
 
         let mut st = self.state.write().await;
-        if relay_lists.is_empty() && blossom_lists.is_empty() {
+        if relay_pop.is_empty() || blossom_pop.is_empty() {
             // Keep the previous sample rather than wiping it; try again next cycle.
-            let w = "discovery got nothing from the seeds; keeping the previous sample";
+            let w = "discovery incomplete for one or both lists; keeping the previous sample";
             tracing::warn!("{w}");
             self.db.log(None, "warn", w);
             return;
@@ -532,11 +546,20 @@ impl Keeper {
 
     /// The managed accounts and everyone they follow (kind 3).
     async fn trusted_authors(&self, sources: &[String], timeout: Duration) -> Vec<PublicKey> {
+        let admins: BTreeSet<_> = self
+            .db
+            .users()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|u| u.is_admin)
+            .map(|u| u.id)
+            .collect();
         let managed: Vec<PublicKey> = self
             .db
             .accounts(None)
             .unwrap_or_default()
             .iter()
+            .filter(|a| admins.contains(&a.user_id))
             .filter_map(|a| PublicKey::from_hex(&a.pubkey).ok())
             .collect();
         if managed.is_empty() {
@@ -557,7 +580,11 @@ impl Keeper {
             }
             out.extend(ev.tags.public_keys());
         }
-        out.into_iter().take(MAX_TRUSTED_AUTHORS).collect()
+        let mut authors: Vec<_> = out.into_iter().collect();
+        use rand::seq::SliceRandom;
+        authors.shuffle(&mut rand::rng());
+        authors.truncate(MAX_TRUSTED_AUTHORS);
+        authors
     }
 
     /// Newest relay and Blossom lists of `authors`.
@@ -568,11 +595,25 @@ impl Keeper {
         timeout: Duration,
     ) -> (Vec<Event>, Vec<Event>) {
         let mut all = Vec::new();
+        let mut budget = 64usize * 1024 * 1024;
         for chunk in authors.chunks(AUTHOR_CHUNK) {
             let f = Filter::new()
                 .authors(chunk.iter().copied())
                 .kinds([Kind::RelayList, Kind::BlossomServerList]);
-            all.extend(net::fetch(sources, f, timeout).await.events);
+            let fetched = net::fetch(sources, f, timeout).await;
+            if fetched.answered == 0 {
+                return (vec![], vec![]);
+            }
+            for e in fetched.events {
+                let Some(left) = budget.checked_sub(e.as_json().len()) else {
+                    return (vec![], vec![]);
+                };
+                budget = left;
+                all.push(e);
+            }
+            if all.len() > 20_000 {
+                return (vec![], vec![]);
+            }
         }
         let allowed: BTreeSet<&PublicKey> = authors.iter().collect();
         let all: Vec<Event> = all
@@ -608,8 +649,8 @@ impl Keeper {
                 .filter(|u| stale(st.blossom.get(u)))
                 .collect();
             if full {
-                r.extend(top(&st.relay_popularity, s.max_relay_probes));
-                b.extend(top(&st.blossom_popularity, s.max_blossom_probes));
+                r.extend(explore(&st.relay_popularity, s.max_relay_probes));
+                b.extend(explore(&st.blossom_popularity, s.max_blossom_probes));
             }
             (r, b)
         };
@@ -635,13 +676,17 @@ impl Keeper {
             r_ok += usize::from(p.ok && p.ineligible.is_none());
             let h = st.relays.entry(u).or_default();
             h.record(p.ok, p.rtt_ms, p.error);
-            h.ineligible = p.ineligible;
+            if p.ok {
+                h.ineligible = p.ineligible;
+            }
         }
         for (u, p) in blossom_results {
             b_ok += usize::from(p.ok && p.ineligible.is_none());
             let h = st.blossom.entry(u).or_default();
             h.record(p.ok, p.rtt_ms, p.error);
-            h.ineligible = p.ineligible;
+            if p.ok {
+                h.ineligible = p.ineligible;
+            }
         }
         if full {
             st.last_probe = Some(state::now());
@@ -656,12 +701,17 @@ impl Keeper {
     /// it last published to, and the busiest relays seen in discovery.
     async fn read_current(&self, s: &Settings, a: &Account, pk: PublicKey) -> Current {
         let mut where_: BTreeSet<String> = Self::seeds(s).into_iter().collect();
-        where_.extend(a.state.current_relays.iter().cloned());
+        where_.extend(a.state.current_relays.iter().take(50).cloned());
         {
             let st = self.state.read().await;
             let mut pop: Vec<(&String, &usize)> = st.relay_popularity.iter().collect();
             pop.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-            where_.extend(pop.into_iter().take(10).map(|(u, _)| u.clone()));
+            where_.extend(
+                pop.into_iter()
+                    .filter(|(u, _)| !Self::relay_excluded(s, u))
+                    .take(10)
+                    .map(|(u, _)| u.clone()),
+            );
         }
         let where_: Vec<String> = where_.into_iter().collect();
         let filter = Filter::new().author(pk).kinds([
@@ -669,14 +719,25 @@ impl Keeper {
             Kind::BlossomServerList,
             Kind::Metadata,
         ]);
-        let fetched = net::fetch(&where_, filter, Self::timeout(s) * 2).await;
+        let Ok(fetched) = tokio::time::timeout(
+            Self::timeout(s) * 3,
+            net::fetch(&where_, filter, Self::timeout(s) * 2),
+        )
+        .await
+        else {
+            return Current::default();
+        };
         let events = fetched.events;
 
         let newest = |k: Kind| {
             events
                 .iter()
                 .filter(|e| e.kind == k && e.pubkey == pk)
-                .max_by_key(|e| e.created_at)
+                .max_by(|a, b| {
+                    a.created_at
+                        .cmp(&b.created_at)
+                        .then_with(|| b.id.cmp(&a.id))
+                })
                 .cloned()
         };
         let mut cur = Current {
@@ -700,6 +761,9 @@ impl Keeper {
             let mut seen = BTreeSet::new();
             cur.blossom = server_tags(ev).filter(|u| seen.insert(u.clone())).collect();
         }
+        if cur.relays.len() > 50 || cur.blossom.len() > 50 {
+            return Current::default();
+        }
         cur
     }
 
@@ -715,7 +779,15 @@ impl Keeper {
         let is_relay = kind == Kind::RelayList;
         let norm: fn(&str) -> Option<String> = if is_relay { urls::relay } else { urls::blossom };
         let never = |u: &str| urls::listed(u, &l.never, norm);
-        let pins: Vec<String> = l.always.iter().filter(|u| !never(u)).cloned().collect();
+        let allowed = |u: &str| {
+            !never(u)
+                && !(if is_relay {
+                    Self::relay_excluded(s, u)
+                } else {
+                    Self::blossom_excluded(s, u)
+                })
+        };
+        let pins: Vec<String> = l.always.iter().filter(|u| allowed(u)).cloned().collect();
         if l.mode == Mode::Manual {
             // Exactly what the user listed, healthy or not.
             return pins;
@@ -740,26 +812,25 @@ impl Keeper {
         // days), plus this account's own entries. Other users' pins are not
         // candidates for this account.
         let min_age = s.candidate_min_age_days * 86_400;
-        let own: BTreeSet<&String> = existing.iter().chain(&pins).chain(&l.starter).collect();
+        let own: BTreeSet<&String> = existing.iter().chain(&pins).collect();
+        let expected = if s.trusted_discovery {
+            "trusted"
+        } else {
+            "public"
+        };
         let mut all: BTreeSet<&String> = pop
             .keys()
+            .filter(|_| st.sample_mode.as_deref() == Some(expected))
             .filter(|u| {
                 first_seen
                     .get(*u)
-                    .is_none_or(|t| state::now().saturating_sub(*t) >= min_age)
+                    .is_some_and(|t| state::now().saturating_sub(*t) >= min_age)
             })
             .collect();
         all.extend(own.iter().copied());
         let cands: Vec<Candidate> = all
             .into_iter()
-            .filter(|u| !never(u))
-            .filter(|u| {
-                if is_relay {
-                    !Self::relay_excluded(s, u)
-                } else {
-                    !Self::blossom_excluded(s, u)
-                }
-            })
+            .filter(|u| allowed(u))
             .map(|u| Candidate {
                 url: u,
                 popularity: pop.get(u).copied().unwrap_or(0),
@@ -774,7 +845,6 @@ impl Keeper {
         &self,
         s: &Settings,
         acct: &Account,
-        keys: &Keys,
         cur: Current,
         kind: RunKind,
     ) -> Result<AccountState> {
@@ -787,8 +857,16 @@ impl Keeper {
         }
         // A list this service saw before that now reads as missing or older is
         // more likely a bad read than a real change: don't build over it.
-        let relay_unread = stale_read(prev.relay_list_created_at, cur.relay_event.as_ref());
-        let blossom_unread = stale_read(prev.blossom_list_created_at, cur.blossom_event.as_ref());
+        let relay_unread = stale_version(
+            prev.relay_list_created_at,
+            prev.relay_event_id.as_deref(),
+            cur.relay_event.as_ref(),
+        );
+        let blossom_unread = stale_version(
+            prev.blossom_list_created_at,
+            prev.blossom_event_id.as_deref(),
+            cur.blossom_event.as_ref(),
+        );
 
         let cur_relays = cur.relay_urls();
         let want_relays = if pol.relays.mode == Mode::Off {
@@ -817,20 +895,17 @@ impl Keeper {
         };
 
         let rebroadcast_secs = pol.rebroadcast_after_days * 24 * 3600;
-        let age = |ev: &Option<Event>| {
-            ev.as_ref()
-                .map(|e| state::now().saturating_sub(e.created_at.as_secs()))
-        };
         let relay_action = if relay_unread {
             Action::Skip(
                 "published relay list missing or older than last seen; read looks incomplete",
             )
         } else {
             decide(
+                Kind::RelayList,
                 pol.relays.mode != Mode::Off,
                 &want_relays,
                 &cur_relays,
-                age(&cur.relay_event),
+                broadcast_age(cur.relay_event.as_ref(), prev.relay_sent.as_ref()),
                 rebroadcast_secs,
             )
         };
@@ -840,10 +915,11 @@ impl Keeper {
             )
         } else {
             decide(
+                Kind::BlossomServerList,
                 pol.blossom.mode != Mode::Off,
                 &want_blossom,
                 &cur.blossom,
-                age(&cur.blossom_event),
+                broadcast_age(cur.blossom_event.as_ref(), prev.blossom_sent.as_ref()),
                 rebroadcast_secs,
             )
         };
@@ -854,64 +930,130 @@ impl Keeper {
 
         // Where to send: the new relays, the relays clients find the account on
         // today, and the seeds (indexers keep profiles and lists).
-        let mut dest: BTreeSet<String> = want_relays.iter().cloned().collect();
+        let mut dest: BTreeSet<String> = want_relays
+            .iter()
+            .filter(|url| {
+                !cur.relays
+                    .iter()
+                    .any(|(u, m)| u == *url && *m == Some(RelayMetadata::Read))
+            })
+            .cloned()
+            .collect();
         dest.extend(cur.write_relays());
         dest.extend(Self::seeds(s));
         let dest: Vec<String> = dest.into_iter().collect();
 
-        let mut to_send: Vec<(&str, Event)> = Vec::new();
-        match &relay_action {
-            Action::Replace => {
-                let entries = want_relays.iter().map(|u| {
-                    // Keep the read/write marker an existing entry already had.
-                    let meta = cur
-                        .relays
-                        .iter()
-                        .find(|(c, _)| c == u)
-                        .and_then(|(_, m)| *m);
-                    (RelayUrl::parse(u).expect("canonical relay url"), meta)
-                });
-                to_send.push(("relay list", RelayList::new(entries).finalize(keys)?));
-            }
-            Action::Rebroadcast => {
-                if let Some(ev) = &cur.relay_event {
-                    to_send.push(("relay list (rebroadcast)", ev.clone()));
-                }
-            }
-            Action::Keep | Action::Skip(_) => {}
-        }
-        match &blossom_action {
-            Action::Replace => {
-                let servers = want_blossom.iter().filter_map(|u| Url::parse(u).ok());
-                to_send.push((
-                    "Blossom list",
-                    BlossomServerList::new(servers).finalize(keys)?,
-                ));
-            }
-            Action::Rebroadcast => {
-                if let Some(ev) = &cur.blossom_event {
-                    to_send.push(("Blossom list (rebroadcast)", ev.clone()));
-                }
-            }
-            Action::Keep | Action::Skip(_) => {}
-        }
-        if !to_send.is_empty()
-            && let Some(p) = &cur.profile_event
-        {
-            // The profile as it is, already signed by the account: never re-signed.
-            to_send.push(("profile (rebroadcast)", p.clone()));
-        }
-
         let publish = s.publishing_enabled && pol.publish && kind != RunKind::Preview;
+        let authorized = || -> Result<bool> {
+            Ok(!self.vault.is_locked()
+                && self.db.account(acct.id)?.is_some_and(|a| {
+                    a.revision == acct.revision
+                        && a.user_id == acct.user_id
+                        && a.pubkey == acct.pubkey
+                        && a.settings.publish
+                })
+                && self.db.settings()? == *s)
+        };
+        let mut a = prev.clone();
+        let mut to_send: Vec<(&str, Event)> = Vec::new();
+        if publish
+            && (matches!(relay_action, Action::Replace | Action::Rebroadcast)
+                || matches!(blossom_action, Action::Replace | Action::Rebroadcast))
+        {
+            anyhow::ensure!(authorized()?, "publishing policy changed");
+            let latest = self
+                .read_current(s, acct, PublicKey::from_hex(&acct.pubkey)?)
+                .await;
+            anyhow::ensure!(
+                latest.answered > 0
+                    && latest.relay_event == cur.relay_event
+                    && latest.blossom_event == cur.blossom_event,
+                "lists changed during probes or confirmation failed"
+            );
+            let sign = |builder: EventBuilder, previous: &Option<Event>| -> Result<Event> {
+                anyhow::ensure!(authorized()?, "publishing policy changed");
+                let now = state::now();
+                anyhow::ensure!(
+                    previous
+                        .as_ref()
+                        .is_none_or(|ev| ev.created_at.as_secs() < now),
+                    "wait for clock to pass current event"
+                );
+                let (secret, legacy) = self.vault.open(&acct.nsec_enc, &acct.pubkey)?;
+                let keys = Keys::parse(secret.as_str()).context("invalid stored signing key")?;
+                anyhow::ensure!(
+                    keys.public_key().to_hex() == acct.pubkey,
+                    "account identity mismatch"
+                );
+                if legacy {
+                    self.db
+                        .reseal(acct, &self.vault.seal(&secret, &acct.pubkey)?)?;
+                }
+                Ok(builder
+                    .custom_created_at(Timestamp::from_secs(now))
+                    .finalize(&keys)?)
+            };
+            match &relay_action {
+                Action::Replace => {
+                    let entries = want_relays
+                        .iter()
+                        .map(|u| -> Result<_> {
+                            // Keep the read/write marker an existing entry already had.
+                            let meta = cur
+                                .relays
+                                .iter()
+                                .find(|(c, _)| c == u)
+                                .and_then(|(_, m)| *m);
+                            Ok((RelayUrl::parse(u)?, meta))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    to_send.push((
+                        "relay list",
+                        sign(
+                            RelayList::new(entries).into_event_builder(),
+                            &cur.relay_event,
+                        )?,
+                    ));
+                }
+                Action::Rebroadcast => {
+                    if let Some(ev) = &cur.relay_event {
+                        to_send.push(("relay list (rebroadcast)", ev.clone()));
+                    }
+                }
+                Action::Keep | Action::Skip(_) => {}
+            }
+            match &blossom_action {
+                Action::Replace => {
+                    let servers = want_blossom
+                        .iter()
+                        .map(|u| Url::parse(u))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    to_send.push((
+                        "Blossom list",
+                        sign(
+                            BlossomServerList::new(servers).into_event_builder(),
+                            &cur.blossom_event,
+                        )?,
+                    ));
+                }
+                Action::Rebroadcast => {
+                    if let Some(ev) = &cur.blossom_event {
+                        to_send.push(("Blossom list (rebroadcast)", ev.clone()));
+                    }
+                }
+                Action::Keep | Action::Skip(_) => {}
+            }
+        }
         let mut rejected_now: Vec<String> = Vec::new();
         let mut published = false;
         let mut sent_relay_list = false;
         let mut sent_blossom_list = false;
-        // The account may have been deleted while this run was going.
-        let publish = publish && self.db.account(acct.id)?.is_some();
         if publish {
             for (what, ev) in &to_send {
-                match net::send(ev, &dest, Self::timeout(s)).await {
+                if !authorized()? {
+                    break;
+                }
+                match net::send(ev, &dest, Self::timeout(s), &authorized).await {
                     Ok(rep) => {
                         self.db.log(
                             Some(acct.id),
@@ -928,12 +1070,20 @@ impl Keeper {
                                 "warn",
                                 &format!("{u} refused {what}: {why}"),
                             );
-                            if want_relays.contains(u) {
+                            if ev.kind == Kind::RelayList && want_relays.contains(u) {
                                 rejected_now.push(u.clone());
                             }
                         }
                         let landed = !rep.accepted.is_empty();
                         published |= landed;
+                        if landed {
+                            let record = Some((ev.id.to_hex(), state::now()));
+                            if ev.kind == Kind::RelayList {
+                                a.relay_sent = record;
+                            } else {
+                                a.blossom_sent = record;
+                            }
+                        }
                         match *what {
                             "relay list" => sent_relay_list = landed,
                             "Blossom list" => sent_blossom_list = landed,
@@ -954,22 +1104,12 @@ impl Keeper {
         } else {
             "dry run: publishing is off for this account"
         };
-        let summary = if !publish && !to_send.is_empty() {
-            let kinds: Vec<&str> = to_send.iter().map(|(w, _)| *w).collect();
-            format!(
-                "{why_dry}, would send {} to {} relays; {}",
-                kinds.join(", "),
-                dest.len(),
-                notes.join("; ")
-            )
-        } else if !publish {
-            format!("{why_dry}; {}", notes.join("; "))
-        } else {
+        let summary = if publish {
             notes.join("; ")
+        } else {
+            format!("{why_dry}; {}", notes.join("; "))
         };
         self.db.log(Some(acct.id), "info", &summary);
-
-        let mut a = prev.clone();
         a.planned_relays = want_relays.clone();
         a.planned_blossom = want_blossom.clone();
         a.last_dry_run = !publish;
@@ -983,6 +1123,7 @@ impl Keeper {
         // still holds next run.
         if sent_relay_list {
             a.current_relays = want_relays.clone();
+            a.relay_event_id = a.relay_sent.as_ref().map(|v| v.0.clone());
             a.relay_list_created_at = sent_at("relay list");
             a.current_relay_markers = want_relays
                 .iter()
@@ -997,6 +1138,7 @@ impl Keeper {
                 .collect();
         } else if !relay_unread {
             a.current_relays = cur_relays.clone();
+            a.relay_event_id = cur.relay_event.as_ref().map(|e| e.id.to_hex());
             a.relay_list_created_at = cur.relay_event.as_ref().map(|e| e.created_at.as_secs());
             a.current_relay_markers = cur
                 .relays
@@ -1006,9 +1148,11 @@ impl Keeper {
         }
         if sent_blossom_list {
             a.current_blossom = want_blossom;
+            a.blossom_event_id = a.blossom_sent.as_ref().map(|v| v.0.clone());
             a.blossom_list_created_at = sent_at("Blossom list");
         } else if !blossom_unread {
             a.current_blossom = cur.blossom.clone();
+            a.blossom_event_id = cur.blossom_event.as_ref().map(|e| e.id.to_hex());
             a.blossom_list_created_at = cur.blossom_event.as_ref().map(|e| e.created_at.as_secs());
         }
         if let Some(p) = &cur.profile_event
@@ -1050,7 +1194,11 @@ impl Action {
             Action::Replace => {
                 let added: Vec<&String> = want.iter().filter(|u| !cur.contains(u)).collect();
                 let removed: Vec<&String> = cur.iter().filter(|u| !want.contains(u)).collect();
-                format!("{what}: update, add {added:?}, drop {removed:?}")
+                if added.is_empty() && removed.is_empty() {
+                    format!("{what}: update priority order")
+                } else {
+                    format!("{what}: update, add {added:?}, drop {removed:?}")
+                }
             }
             Action::Rebroadcast => format!("{what}: unchanged, rebroadcast"),
             Action::Keep => format!("{what}: unchanged"),
@@ -1059,17 +1207,33 @@ impl Action {
     }
 }
 
+fn broadcast_age(ev: Option<&Event>, sent: Option<&(String, u64)>) -> Option<u64> {
+    let e = ev?;
+    let last = sent.filter(|v| v.0 == e.id.to_hex()).map_or(0, |v| v.1);
+    Some(state::now().saturating_sub(last.max(e.created_at.as_secs())))
+}
+
+fn stale_version(at: Option<u64>, id: Option<&str>, got: Option<&Event>) -> bool {
+    stale_read(at, got)
+        || got.is_some_and(|e| {
+            e.created_at.as_secs() > state::now()
+                || (Some(e.created_at.as_secs()) == at
+                    && id.is_some_and(|v| v < e.id.to_hex().as_str()))
+        })
+}
+
 /// True when an earlier cycle saw a list published at `seen_at` but this read
 /// returned nothing, or something older.
 fn stale_read(seen_at: Option<u64>, got: Option<&Event>) -> bool {
     match (seen_at, got) {
-        (Some(t), None) => t > 0,
+        (Some(_), None) => true,
         (Some(t), Some(ev)) => ev.created_at.as_secs() < t,
         (None, _) => false,
     }
 }
 
 fn decide(
+    kind: Kind,
     managed: bool,
     want: &[String],
     cur: &[String],
@@ -1083,7 +1247,12 @@ fn decide(
         // Never publish an empty list over a real one.
         return Action::Skip("no healthy candidates found");
     }
-    if !select::same_set(want, cur) {
+    let unchanged = if kind == Kind::BlossomServerList {
+        want == cur
+    } else {
+        select::same_set(want, cur)
+    };
+    if !unchanged {
         return Action::Replace;
     }
     match age_secs {
@@ -1100,6 +1269,24 @@ fn server_tags(ev: &Event) -> impl Iterator<Item = String> + '_ {
             .then(|| s.get(1).and_then(|u| urls::blossom(u)))
             .flatten()
     })
+}
+
+fn rotate(urls: BTreeSet<String>, limit: usize) -> BTreeSet<String> {
+    if urls.len() <= limit {
+        return urls;
+    }
+    let mut v: Vec<_> = urls.into_iter().collect();
+    use rand::seq::SliceRandom;
+    v.shuffle(&mut rand::rng());
+    v.into_iter().take(limit).collect()
+}
+
+fn explore(pop: &BTreeMap<String, usize>, limit: usize) -> BTreeSet<String> {
+    let reserve = (limit / 10).max(1);
+    let mut urls = top(pop, limit.saturating_sub(reserve));
+    let rest = pop.keys().filter(|u| !urls.contains(*u)).cloned().collect();
+    urls.extend(rotate(rest, reserve));
+    urls
 }
 
 fn top(pop: &BTreeMap<String, usize>, n: usize) -> BTreeSet<String> {
@@ -1141,15 +1328,16 @@ mod tests {
     fn decide_never_wipes_and_rebroadcasts_old_lists() {
         let week = 7 * 24 * 3600;
         assert_eq!(
-            decide(true, &[], &s(&["wss://a"]), Some(0), week),
+            decide(Kind::RelayList, true, &[], &s(&["wss://a"]), Some(0), week),
             Action::Skip("no healthy candidates found")
         );
         assert_eq!(
-            decide(true, &s(&["wss://a"]), &s(&[]), None, week),
+            decide(Kind::RelayList, true, &s(&["wss://a"]), &s(&[]), None, week),
             Action::Replace
         );
         assert_eq!(
             decide(
+                Kind::RelayList,
                 true,
                 &s(&["wss://a", "wss://b"]),
                 &s(&["wss://b", "wss://a"]),
@@ -1160,6 +1348,7 @@ mod tests {
         );
         assert_eq!(
             decide(
+                Kind::RelayList,
                 true,
                 &s(&["wss://a"]),
                 &s(&["wss://a"]),
@@ -1169,7 +1358,14 @@ mod tests {
             Action::Rebroadcast
         );
         assert_eq!(
-            decide(false, &s(&["wss://a"]), &s(&[]), None, week),
+            decide(
+                Kind::RelayList,
+                false,
+                &s(&["wss://a"]),
+                &s(&[]),
+                None,
+                week
+            ),
             Action::Skip("not managed")
         );
     }
@@ -1195,5 +1391,96 @@ mod tests {
         m.insert("wss://c".to_string(), 5);
         let t = top(&m, 2);
         assert!(t.contains("wss://b") && t.contains("wss://c"));
+    }
+
+    #[test]
+    fn broadcast_uses_receipt_and_checks_ties() {
+        let e = EventBuilder::new(Kind::RelayList, "")
+            .custom_created_at(Timestamp::from_secs(100))
+            .finalize(&Keys::generate())
+            .unwrap();
+        assert!(stale_version(Some(100), Some(&"0".repeat(64)), Some(&e)));
+        assert!(!stale_version(Some(100), Some(&e.id.to_hex()), Some(&e)));
+        assert!(broadcast_age(Some(&e), Some(&(e.id.to_hex(), state::now()))).unwrap() < 5);
+        assert!(broadcast_age(Some(&e), Some(&("other".into(), state::now()))).unwrap() > 100);
+    }
+
+    #[tokio::test]
+    async fn preview_needs_no_secret_and_keeps_blossom_order() {
+        let db = Arc::new(Db::memory().unwrap());
+        let uid = db
+            .create_user("alice", "h", true, false, true)
+            .unwrap()
+            .unwrap();
+        let mut policy = crate::settings::AccountSettings::default();
+        policy.blossom.mode = Mode::Manual;
+        policy.blossom.always = s(&["https://b.org/", "https://a.org/"]);
+        policy.publish = true;
+        let keys = Keys::generate();
+        let id = db
+            .create_account(
+                uid,
+                "a",
+                &keys.public_key().to_hex(),
+                b"unreadable",
+                &policy,
+            )
+            .unwrap();
+        let a = db.account(id).unwrap().unwrap();
+        let k = Keeper::new(db, Arc::new(Vault::from_key(&[0; 32]))).unwrap();
+        let cur = Current {
+            answered: 1,
+            blossom: s(&["https://a.org/", "https://b.org/"]),
+            ..Default::default()
+        };
+        let st = k
+            .reconcile(&Settings::default(), &a, cur, RunKind::Preview)
+            .await
+            .unwrap();
+        assert!(st.last_message.unwrap().contains("Blossom list: update"));
+        assert!(st.last_publish.is_none());
+        assert!(
+            k.reconcile(
+                &Settings::default(),
+                &a,
+                Current::default(),
+                RunKind::Manual
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn enforce_age_seeds_and_starter_scope() {
+        let k = Keeper::new(
+            Arc::new(Db::memory().unwrap()),
+            Arc::new(Vault::from_key(&[0; 32])),
+        )
+        .unwrap();
+        let s = Settings::default();
+        let mut l = ListSettings::default();
+        l.always.push(s.seeds[0].clone());
+        l.mode = Mode::Manual;
+        let a = AccountState::default();
+        assert!(k.choose(&s, &l, Kind::RelayList, None, &a).await.is_empty());
+        l.mode = Mode::Auto;
+        let url = "wss://relay.org".to_owned();
+        l.starter.push(url.clone());
+        {
+            let mut st = k.state.write().await;
+            st.sample_mode = Some("trusted".into());
+            st.relay_popularity.insert(url.clone(), 42);
+            st.relays
+                .entry(url.clone())
+                .or_default()
+                .record(true, Some(1), None);
+        }
+        assert!(
+            k.choose(&s, &l, Kind::RelayList, Some(&[]), &a)
+                .await
+                .is_empty()
+        );
+        assert_eq!(k.choose(&s, &l, Kind::RelayList, None, &a).await, vec![url]);
     }
 }

@@ -43,8 +43,8 @@ pub fn relay(input: &str) -> Option<String> {
         return None;
     }
     let url = RelayUrl::parse(input.trim()).ok()?;
-    let s = url.as_str_without_trailing_slash().to_ascii_lowercase();
-    if !s.starts_with("wss://") {
+    let s = url.as_str_without_trailing_slash().to_owned();
+    if !s.starts_with("wss://") || s.contains('@') || s.contains('#') {
         return None;
     }
     if url.is_onion() || url.is_localhost() || url.is_local_addr() {
@@ -102,8 +102,8 @@ pub fn host(url: &str) -> Option<String> {
 pub fn listed(url: &str, list: &[String], norm: fn(&str) -> Option<String>) -> bool {
     let h = host(url);
     list.iter().any(|entry| {
-        let e = entry.trim().to_ascii_lowercase();
-        norm(&e).as_deref() == Some(url) || h.as_deref() == Some(e.as_str())
+        let e = entry.trim();
+        norm(e).as_deref() == Some(url) || h.as_ref().is_some_and(|v| v.eq_ignore_ascii_case(e))
     })
 }
 
@@ -165,5 +165,14 @@ mod tests {
         assert!(listed("wss://purplepag.es", &list, relay));
         assert!(listed("wss://nos.lol", &list, relay));
         assert!(!listed("wss://relay.damus.io", &list, relay));
+    }
+
+    #[test]
+    fn preserve_case_sensitive_routes() {
+        assert_eq!(
+            relay("wss://Relay.org/Case?ID=X").as_deref(),
+            Some("wss://relay.org/Case?ID=X")
+        );
+        assert!(relay("wss://user:password@relay.org").is_none());
     }
 }

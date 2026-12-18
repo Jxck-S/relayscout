@@ -15,10 +15,24 @@ pub struct Candidate<'a> {
 }
 
 impl Candidate<'_> {
+    fn fresh(&self) -> bool {
+        self.health
+            .is_some_and(|h| crate::state::now().saturating_sub(h.last_checked) <= 24 * 3600)
+    }
+    fn grace(&self) -> bool {
+        self.fresh()
+            && !self.rejected
+            && self.health.is_some_and(|h| {
+                h.ineligible.is_none()
+                    && h.last_result() == Some(false)
+                    && h.history.iter().rev().nth(1) == Some(&true)
+            })
+    }
     /// Usable now: its latest probe passed, it asks for no auth or payment,
     /// and it hasn't refused this account's lists lately.
     pub fn eligible(&self) -> bool {
-        !self.rejected
+        self.fresh()
+            && !self.rejected
             && self
                 .health
                 .is_some_and(|h| h.ineligible.is_none() && h.last_result() == Some(true))
@@ -27,7 +41,7 @@ impl Candidate<'_> {
     /// Answered its latest probe. Enough for a pinned entry: you may well pay
     /// for, or be allowed on, a server that turns strangers away.
     pub fn reachable(&self) -> bool {
-        !self.rejected && self.health.is_some_and(|h| h.last_result() == Some(true))
+        self.fresh() && !self.rejected && self.health.is_some_and(|h| h.last_result() == Some(true))
     }
 }
 
@@ -66,7 +80,12 @@ pub fn pick(
     keep_existing: bool,
     count: usize,
 ) -> Vec<String> {
-    let max_pop = candidates.iter().map(|c| c.popularity).max().unwrap_or(0);
+    let max_pop = candidates
+        .iter()
+        .filter(|c| c.eligible())
+        .map(|c| c.popularity)
+        .max()
+        .unwrap_or(0);
     let by_url: BTreeMap<&str, &Candidate<'_>> = candidates.iter().map(|c| (c.url, c)).collect();
     let reachable = |u: &str| by_url.get(u).is_some_and(|c| c.reachable());
 
@@ -93,12 +112,16 @@ pub fn pick(
     });
 
     if keep_existing {
-        for c in &ranked {
+        // Preserve the order of surviving entries, including Blossom priority.
+        for u in existing {
             if out.len() >= count {
                 break;
             }
-            if existing.iter().any(|e| e == c.url) {
-                push(c.url, &mut out);
+            if by_url
+                .get(u.as_str())
+                .is_some_and(|c| c.eligible() || c.grace())
+            {
+                push(u, &mut out);
             }
         }
     }
@@ -252,5 +275,31 @@ mod tests {
             &["b".into(), "a".into()]
         ));
         assert!(!same_set(&["a".into()], &["a".into(), "b".into()]));
+    }
+
+    #[test]
+    fn grace_expires_after_two_failures_or_stale_probe() {
+        let mut h = healthy(10);
+        h.record(false, None, None);
+        let check = |h: &Health| {
+            pick(
+                &[Candidate {
+                    url: "a",
+                    health: Some(h),
+                    popularity: 1,
+                    rejected: false,
+                }],
+                &["a".into()],
+                &[],
+                true,
+                1,
+            )
+        };
+        assert_eq!(check(&h), vec!["a"]);
+        h.record(false, None, None);
+        assert!(check(&h).is_empty());
+        h.record(true, Some(10), None);
+        h.last_checked = 0;
+        assert!(check(&h).is_empty());
     }
 }
