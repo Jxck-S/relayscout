@@ -6,9 +6,6 @@ master.key
 # Local working notes, kept out of the repo
 HANDOFF.md
 
-# Local deploy inventories
-deploy/ansible/inventory*.ini
-
 # Local vault secrets
 passphrase
 .env

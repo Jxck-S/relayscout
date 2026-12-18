@@ -59,9 +59,6 @@ locked if the passphrase is omitted. An admin can unlock it in the UI.
 `RELAYSCOUT_ALLOW_UNPROTECTED_KEY=1` explicitly permits plaintext storage
 and should be used only for recovery.
 
-See the [local security issue checklist](docs/security-issues.md) for
-migration and behavior changes.
-
 ## Running it on a server
 
 Keep the HTTP listener on loopback. For remote access, use an SSH tunnel
@@ -96,15 +93,13 @@ Commands:
 
 ## Other ways to install
 
-- **Ansible:** [deploy/ansible/relayscout.yml](deploy/ansible/relayscout.yml)
-  installs or updates it on any host with Docker, listening on loopback with a random passphrase.
 - **Binary:** download a Linux build from
   [Releases](https://github.com/Jxck-S/relayscout/releases) and run
   `./relayscout` (the dashboard is built in).
 
 ## Updating
 
-`docker compose pull && docker compose up -d`, or re-run the Ansible playbook.
+`docker compose pull && docker compose up -d`.
 
 ## Build without Docker
 
