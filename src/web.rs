@@ -44,6 +44,8 @@ pub const MAX_BODY: usize = 64 * 1024;
 #[derive(Clone)]
 pub struct Options {
     pub secure_cookies: bool,
+    /// Allow plain HTTP from non-localhost addresses (trusted LAN).
+    pub allow_http: bool,
     /// Use the last X-Forwarded-For entry as the client address (behind a
     /// reverse proxy that sets it).
     pub trust_proxy: bool,
@@ -335,6 +337,7 @@ async fn host_guard(State(app): State<App>, req: Request, next: Next) -> Respons
         app.opts.allowed_hosts.contains(&name)
     };
     if !app.opts.secure_cookies
+        && !app.opts.allow_http
         && name != "localhost"
         && !name
             .parse::<std::net::IpAddr>()
@@ -1399,6 +1402,7 @@ mod tests {
     fn opts() -> Options {
         Options {
             secure_cookies: false,
+            allow_http: false,
             trust_proxy: false,
             allowed_hosts: vec![
                 "relayscout.example.org".into(),
@@ -1855,6 +1859,44 @@ mod tests {
                 StatusCode::MISDIRECTED_REQUEST
             );
         }
+    }
+
+    #[tokio::test]
+    async fn plain_http_lan_host_needs_the_switch() {
+        let get = |host: &'static str| {
+            HttpRequest::get("/api/setup")
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let mut a = app();
+        Arc::make_mut(&mut a.opts).allowed_hosts = vec!["192.168.1.5".into()];
+        assert_eq!(
+            router(a.clone())
+                .oneshot(get("192.168.1.5:8787"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        Arc::make_mut(&mut a.opts).allow_http = true;
+        assert_ne!(
+            router(a.clone())
+                .oneshot(get("192.168.1.5:8787"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        // The switch doesn't widen the allowlist.
+        assert_eq!(
+            router(a)
+                .oneshot(get("192.168.1.6:8787"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
     }
 
     #[tokio::test]

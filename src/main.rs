@@ -37,6 +37,11 @@ struct Cli {
     /// Mark the session cookie Secure (set when served over https).
     #[arg(long, env = "RELAYSCOUT_SECURE_COOKIES")]
     secure_cookies: bool,
+    /// Serve the dashboard over plain HTTP to non-localhost addresses (for
+    /// example on a trusted LAN). Passwords and session cookies then cross
+    /// the network unencrypted. Off: only localhost works without HTTPS.
+    #[arg(long, env = "RELAYSCOUT_ALLOW_HTTP")]
+    allow_http: bool,
     /// Behind a reverse proxy: take the client address for rate limiting
     /// from the last X-Forwarded-For entry.
     #[arg(long, env = "RELAYSCOUT_TRUST_PROXY")]
@@ -181,6 +186,7 @@ async fn run(secrets: crypto::Secrets) -> Result<()> {
             keeper.check_vault_fingerprint()?;
             let opts = web::Options {
                 secure_cookies: cli.secure_cookies,
+                allow_http: cli.allow_http,
                 trust_proxy: cli.trust_proxy,
                 allowed_hosts: cli
                     .allowed_hosts

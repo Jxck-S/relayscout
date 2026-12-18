@@ -106,7 +106,8 @@ Blossom probes sign with a throwaway key, never an account's.
 - Username and password login (Argon2), HttpOnly SameSite=Strict session
   cookie, a custom header required on every change (blocks cross-site forms).
 - The first admin needs a one-time setup token from the server log.
-- With secure cookies off only loopback hostnames and addresses are accepted.
+- With secure cookies off only loopback hostnames and addresses are accepted,
+  unless `RELAYSCOUT_ALLOW_HTTP=true` opts in to plain HTTP (a trusted LAN).
   An explicit `RELAYSCOUT_ALLOWED_HOSTS` list replaces the default hosts.
   Unsafe browser requests must match the expected origin when supplied.
 - Login attempts are rate-limited per client and account; password hashing runs a few at

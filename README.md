@@ -73,6 +73,7 @@ direct backend access. For HTTPS set the following options.
 |---|---|
 | `RELAYSCOUT_ALLOWED_HOSTS=relays.example.com` | the domain names the dashboard answers to |
 | `RELAYSCOUT_SECURE_COOKIES=true` | HTTPS-only login cookie |
+| `RELAYSCOUT_ALLOW_HTTP=true` | allow plain HTTP from other machines, for a trusted LAN (logins cross the network unencrypted); list the address in `RELAYSCOUT_ALLOWED_HOSTS` too |
 | `RELAYSCOUT_TRUST_PROXY=true` | read the visitor's address from your proxy |
 
 Other settings:
