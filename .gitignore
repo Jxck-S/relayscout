@@ -1,0 +1,7 @@
+/target
+/data
+*.nsec
+master.key
+
+# Local working notes, kept out of the repo
+HANDOFF.md

@@ -1,0 +1,7 @@
+target
+data
+*.nsec
+master.key
+.git
+web/node_modules
+web/dist
