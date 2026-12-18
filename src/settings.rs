@@ -56,7 +56,10 @@ impl Default for Settings {
             dead_after_failures: 3,
             discovery_hours: 24,
             probe_hours: 6,
-            sample_lists: 2000,
+            // purplepag.es alone holds ~40k relay lists and ~35k Blossom
+            // lists; the newest few thousand skew toward brand-new accounts
+            // and rank noticeably differently from the full picture.
+            sample_lists: 25_000,
             max_relay_probes: 60,
             max_blossom_probes: 30,
             probe_timeout_secs: 8,
@@ -91,7 +94,7 @@ impl Settings {
         if !(2..=60).contains(&self.probe_timeout_secs) {
             return Err("probe timeout must be 2 to 60 seconds".into());
         }
-        self.sample_lists = self.sample_lists.clamp(100, 20_000);
+        self.sample_lists = self.sample_lists.clamp(100, 100_000);
         self.max_relay_probes = self.max_relay_probes.clamp(5, 500);
         self.max_blossom_probes = self.max_blossom_probes.clamp(5, 500);
         self.dead_after_failures = self.dead_after_failures.max(1);

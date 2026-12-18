@@ -116,7 +116,7 @@ export function SettingsPage() {
           <CardContent className="space-y-4">
             <NumberField id="disc" label="Rediscover every" value={d.discovery_hours} onChange={(n) => set({ discovery_hours: n })} min={1} max={720} suffix="hours" />
             <NumberField id="probe" label="Re-probe popular servers every" value={d.probe_hours} onChange={(n) => set({ probe_hours: n })} min={1} max={720} suffix="hours" />
-            <NumberField id="sample" label="Lists sampled per seed" value={d.sample_lists} onChange={(n) => set({ sample_lists: n })} min={100} max={20000} />
+            <NumberField id="sample" label="Lists sampled per seed" value={d.sample_lists} onChange={(n) => set({ sample_lists: n })} min={100} max={100000} />
             <NumberField id="mrp" label="Relays probed" hint="The most used ones, plus everything accounts use" value={d.max_relay_probes} onChange={(n) => set({ max_relay_probes: n })} min={5} max={500} />
             <NumberField id="mbp" label="Blossom servers probed" value={d.max_blossom_probes} onChange={(n) => set({ max_blossom_probes: n })} min={5} max={500} />
             <NumberField id="pt" label="Probe timeout" value={d.probe_timeout_secs} onChange={(n) => set({ probe_timeout_secs: n })} min={2} max={60} suffix="sec" />

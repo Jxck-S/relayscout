@@ -133,11 +133,12 @@ pub async fn fetch_sample(
                     let Some(oldest) = page.iter().map(|e| e.created_at).min() else {
                         break;
                     };
-                    let full = page.len() >= PAGE.min(total - out.len());
                     out.extend(page);
-                    // Step past the oldest second seen. A few events sharing
-                    // that exact second may be missed; for a sample that's fine.
-                    if !full || oldest.as_secs() == 0 {
+                    // Keep paging until a relay returns nothing: relays often
+                    // send a little less than the limit mid-history. Step past
+                    // the oldest second seen (a few events sharing it may be
+                    // missed; for a sample that's fine).
+                    if oldest.as_secs() == 0 || until.is_some_and(|u| oldest >= u) {
                         break;
                     }
                     until = Some(Timestamp::from_secs(oldest.as_secs() - 1));
