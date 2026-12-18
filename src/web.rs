@@ -62,7 +62,6 @@ pub struct App {
     /// Failed logins per client address, and per address + username.
     login_ip: Arc<Throttle>,
     login_user: Arc<Throttle>,
-    login_account: Arc<Throttle>,
     /// Wrong current passwords per user.
     password_change: Arc<Throttle>,
     /// Wrong vault passphrases (admins only, separate from logins).
@@ -86,7 +85,6 @@ impl App {
             opts: Arc::new(opts),
             login_ip: Arc::new(Throttle::new(30, WINDOW)),
             login_user: Arc::new(Throttle::new(5, WINDOW)),
-            login_account: Arc::new(Throttle::new(30, WINDOW)),
             password_change: Arc::new(Throttle::new(5, WINDOW)),
             unlock_fails: Arc::new(Throttle::new(10, WINDOW)),
             unlocking: Default::default(),
@@ -570,12 +568,12 @@ async fn login(
     Json(c): Json<Credentials>,
 ) -> ApiResult<(CookieJar, Json<Value>)> {
     let name = c.username.trim().to_ascii_lowercase();
-    // Reserve before hashing, including an aggregate budget across addresses.
+    // Reserve before hashing. Per address, and per address + username:
+    // someone guessing elsewhere can't lock a user out of their own logins.
     let ip_key = format!("ip:{ip}");
     let user_key = format!("{ip}|{name}");
     if !app.login_ip.reserve(&ip_key)
-        || (valid_username(&name)
-            && (!app.login_user.reserve(&user_key) || !app.login_account.reserve(&name)))
+        || (valid_username(&name) && !app.login_user.reserve(&user_key))
     {
         return Err(err(
             StatusCode::TOO_MANY_REQUESTS,
@@ -604,7 +602,6 @@ async fn login(
     match user {
         Some(u) if ok => {
             app.login_ip.refund(&ip_key);
-            app.login_account.refund(&name);
             app.login_user.refund(&user_key);
             let jar = start_session(&app, jar, u.id, &u.password_hash)?;
             Ok((jar, Json(user_json(&u))))
@@ -1738,6 +1735,28 @@ mod tests {
                 4000,
             ))));
         let resp = r.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Guessing from many addresses can't lock the admin out either.
+        let from = |user: &str, pw: &str, last: u8| {
+            let mut req = login(user, pw);
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                    [198, 51, 100, last],
+                    4000,
+                ))));
+            req
+        };
+        for n in 0..35u8 {
+            r.clone()
+                .oneshot(from("admin", "wrong password", 1 + n / 5))
+                .await
+                .unwrap();
+        }
+        let resp = r
+            .clone()
+            .oneshot(from("admin", "long enough pw", 200))
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
     }
 

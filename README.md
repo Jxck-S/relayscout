@@ -20,8 +20,8 @@ when something should change.
 - **Your schedule.** Hourly, daily, weekly, or anything in between, per account.
 - **Preview first.** New accounts start in dry-run mode and show exactly what
   would change before anything is published.
-- **Trusted discovery** counts administrator-owned accounts and their follows.
-  An administrator can explicitly select public discovery instead.
+- **Discovery** samples everyone's lists by default. Trusted mode (opt-in)
+  counts only administrator-owned accounts and their follows.
 - **Key custody** uses encrypted storage and requires a passphrase on first
   initialization unless you supply an external master key or opt out.
 

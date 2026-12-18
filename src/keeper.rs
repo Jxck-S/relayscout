@@ -215,20 +215,6 @@ impl Keeper {
     async fn run_inner(&self, ids: &[i64], kind: RunKind, force_discovery: bool) -> Result<()> {
         let _guard = self.work.lock().await;
         let settings = self.db.settings()?;
-        {
-            let mut state = self.state.write().await;
-            let mode = if settings.trusted_discovery {
-                "trusted"
-            } else {
-                "public"
-            };
-            if state.sample_mode.as_deref().is_some_and(|old| old != mode) {
-                *state = State {
-                    discovery_version: 1,
-                    ..Default::default()
-                };
-            }
-        }
 
         self.set_activity(Some("checking seed relays"));
         tokio::time::timeout(Duration::from_secs(120), self.check_seeds(&settings))
@@ -434,14 +420,21 @@ impl Keeper {
             let authors = self.trusted_authors(&seeds, timeout).await;
             let (r, b) = self.lists_of(&seeds, &authors, timeout).await;
             if r.len() < s.min_trusted_authors {
+                // Too few followed people with lists (bot accounts often
+                // follow no one): sample everyone instead, and say so.
                 self.db.log(
                     None,
                     "warn",
-                    "insufficient trusted relay lists, keeping previous sample",
+                    &format!(
+                        "trusted discovery: only {} followed people have relay lists \
+                         (need {}), using the public sample",
+                        r.len(),
+                        s.min_trusted_authors
+                    ),
                 );
-                return;
+            } else {
+                trusted = Some((authors.len(), r, b));
             }
-            trusted = Some((authors.len(), r, b));
         }
         let (mode, n_trusted, relay_lists, blossom_lists) = match trusted {
             Some((n, r, b)) => ("trusted", n, r, b),
@@ -813,14 +806,11 @@ impl Keeper {
         // candidates for this account.
         let min_age = s.candidate_min_age_days * 86_400;
         let own: BTreeSet<&String> = existing.iter().chain(&pins).collect();
-        let expected = if s.trusted_discovery {
-            "trusted"
-        } else {
-            "public"
-        };
+        // Either kind of sample: trusted mode falls back to the public one
+        // when too few followed people have lists.
         let mut all: BTreeSet<&String> = pop
             .keys()
-            .filter(|_| st.sample_mode.as_deref() == Some(expected))
+            .filter(|_| st.sample_mode.is_some())
             .filter(|u| {
                 first_seen
                     .get(*u)

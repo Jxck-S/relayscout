@@ -35,7 +35,7 @@ pub struct Settings {
     /// accounts themselves) toward popularity. Anyone can publish lists from
     /// thousands of fresh keys, so a plain public sample can be gamed.
     pub trusted_discovery: bool,
-    /// Keep the previous trusted sample below this threshold.
+    /// Below this many followed people with lists, use the public sample.
     pub min_trusted_authors: usize,
     /// A relay or server first seen in discovery is only picked
     /// automatically after this many days.
@@ -71,7 +71,7 @@ impl Default for Settings {
             exclude_blossom: Vec::new(),
             alert_webhook: None,
             publishing_enabled: true,
-            trusted_discovery: true,
+            trusted_discovery: false,
             min_trusted_authors: 50,
             candidate_min_age_days: 3,
         }

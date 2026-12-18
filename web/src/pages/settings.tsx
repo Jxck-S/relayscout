@@ -134,7 +134,7 @@ export function SettingsPage() {
             <div className="flex items-start justify-between gap-4">
               <div className="space-y-1">
                 <Label htmlFor="trusted">Use accounts owned by admins and their follows</Label>
-                <p className="text-xs text-muted-foreground">Keep the previous trusted sample when too few lists are available. Disable to use public discovery.</p>
+                <p className="text-xs text-muted-foreground">Off by default. When too few followed people have relay lists, the public sample is used instead.</p>
               </div>
               <Switch id="trusted" checked={d.trusted_discovery} onCheckedChange={(v) => set({ trusted_discovery: v })} />
             </div>

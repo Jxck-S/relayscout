@@ -9,12 +9,14 @@ Those events on Nostr are the source of truth; relayscout only writes them.
 1. **Sample** (every `discovery_hours`, default 24) from the seeds (default:
    purplepag.es, user.kindpag.es, indexer.coracle.social, directory.yabu.me,
    profiles.nostr1.com) and the 3 most used relays found last time:
-   - **Trusted** uses accounts owned by administrators and their direct
-     follows. If fewer than `min_trusted_authors` relay lists arrive, or
-     either candidate pool is empty, the previous sample stays in use.
-   - **Public** requires an explicit administrator setting. It pages through
-     recent events, overlaps timestamp boundaries and rejects incomplete
-     samples when resource limits are hit. Fake accounts can influence it.
+   - **Public** (the default) pages through recent events from everyone,
+     overlaps timestamp boundaries and rejects incomplete samples when
+     resource limits are hit. Fake accounts can influence it, which the
+     candidate waiting period and health checks below limit.
+   - **Trusted** (opt-in) uses accounts owned by administrators and their
+     direct follows. If fewer than `min_trusted_authors` relay lists arrive,
+     it uses the public sample and logs a warning. If either candidate pool
+     comes back empty, the previous sample stays in use.
 
    Keep each author's newest list and count write relays and Blossom servers
    per person. One-relay lists (bridges, app-generated accounts) don't count.
