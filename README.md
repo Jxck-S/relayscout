@@ -28,10 +28,8 @@ when something should change.
 ## Quick start (Docker)
 
 ```sh
-git clone https://github.com/Jxck-S/relayscout
-cd relayscout
-docker build -t relayscout .
-docker run -d --name relayscout -p 127.0.0.1:8787:8787 -v relayscout:/data relayscout
+docker run -d --name relayscout -p 127.0.0.1:8787:8787 -v relayscout:/data \
+  ghcr.io/jxck-s/relayscout:latest
 docker logs relayscout   # copy the setup token
 ```
 
@@ -47,13 +45,13 @@ That's it. relayscout keeps checking on the schedule you set.
 ## Protect your keys (recommended)
 
 Stored keys are encrypted with a master key in the data folder. Add a
-passphrase so a copied data folder or backup is useless on its own:
+passphrase so a copied data folder or backup is useless on its own. The
+easiest way is the [Compose file](deploy/compose.yaml):
 
 ```sh
-echo 'a long passphrase you will remember' > ./relayscout_pass
-docker run -d --name relayscout -p 127.0.0.1:8787:8787 -v relayscout:/data \
-  -v ./relayscout_pass:/run/secrets/pass:ro \
-  -e RELAYSCOUT_PASSPHRASE_FILE=/run/secrets/pass relayscout
+curl -O https://raw.githubusercontent.com/Jxck-S/relayscout/main/deploy/compose.yaml
+echo 'a long passphrase you will remember' > passphrase && chmod 600 passphrase
+docker compose up -d && docker compose logs   # copy the setup token
 ```
 
 If you start without the passphrase, the dashboard asks an admin to unlock it
@@ -88,6 +86,19 @@ Commands:
 | `relayscout set-passphrase` | add or change the passphrase |
 | `relayscout reset-password <user>` | give a user a new temporary password |
 | `relayscout check-seeds` | test the indexer relays and exit |
+
+## Other ways to install
+
+- **Ansible:** [deploy/ansible/relayscout.yml](deploy/ansible/relayscout.yml)
+  installs or updates it on any host with Docker, listening on the host's LAN
+  address with a random passphrase.
+- **Binary:** download a Linux build from
+  [Releases](https://github.com/Jxck-S/relayscout/releases) and run
+  `./relayscout` (the dashboard is built in).
+
+## Updating
+
+`docker compose pull && docker compose up -d`, or re-run the Ansible playbook.
 
 ## Build without Docker
 
