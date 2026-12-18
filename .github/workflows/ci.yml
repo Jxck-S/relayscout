@@ -9,6 +9,31 @@ permissions:
   contents: read
 
 jobs:
+  # Fails if a Nostr secret key (nsec1...) or a PEM private key appears in any
+  # commit, including ones later deleted. GitHub's secret scanning doesn't
+  # know Nostr keys. A deliberate test value can carry "secret-scan: allow"
+  # on the same line.
+  secrets:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: No secret keys in history
+        run: |
+          pattern='nsec1[02-9ac-hj-np-z]{58}|-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'
+          if hits=$(git log -p --all --format='commit %H' \
+              | grep -E '^commit |^\+' \
+              | grep -E "^commit |$pattern" \
+              | grep -v 'secret-scan: allow' \
+              | grep -B1 -E "$pattern"); then
+            # Show where, never the key itself.
+            echo "$hits" | sed -E "s/$pattern/[REDACTED]/g"
+            echo "::error::Secret key found in git history"
+            exit 1
+          fi
+          echo "No secret keys found."
+
   test:
     runs-on: ubuntu-24.04
     steps:

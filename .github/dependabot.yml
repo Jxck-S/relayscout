@@ -36,6 +36,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Node majors alternate LTS and short-lived releases: upgrade on purpose.
+    ignore:
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
     groups:
       docker:
         patterns: ["*"]
