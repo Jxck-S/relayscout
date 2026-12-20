@@ -175,18 +175,22 @@ pub async fn fetch(relays: &[String], filter: Filter, timeout: Duration) -> Fetc
     out
 }
 
-// Merge one page at a time. Overlap the boundary second and refuse a
+// Page through each source, overlapping the boundary second, and refuse a
 // saturated bucket when the relay gives us no way to advance safely.
+//
+// Fail closed per source: a source that breaks partway (an oversized frame,
+// a timeout) has its partial results dropped, so a truncated read can't skew
+// popularity. The complete reads from the other sources are kept. Before,
+// one source failing emptied the whole sample.
 pub async fn fetch_sample(
     relays: &[String],
     filter: Filter,
     total: usize,
     timeout: Duration,
 ) -> Fetched {
-    let mut best: HashMap<PublicKey, Event> = HashMap::new();
+    let mut per_source: HashMap<usize, Vec<Event>> = HashMap::new();
     let mut budget = 192usize * 1024 * 1024;
     let mut retained = 64usize * 1024 * 1024;
-    let mut answered = 0;
     let mut seen = std::collections::HashSet::new();
     let mut cursors: Vec<_> = relays
         .iter()
@@ -221,20 +225,29 @@ pub async fn fetch_sample(
         .buffer_unordered(4);
         cursors = Vec::new();
         while let Some((source, url, until, count, result)) = requests.next().await {
-            let Ok(events) = result else {
-                if count > 0 {
-                    return Fetched::default();
+            let events = match result {
+                Ok(events) => events,
+                Err(e) => {
+                    if count > 0 {
+                        tracing::warn!(
+                            "discovery: {url} failed after {count} events ({e:#}); dropping its partial read"
+                        );
+                        if let Some(v) = per_source.remove(&source) {
+                            for ev in &v {
+                                retained = retained.saturating_add(ev.as_json().len() + 256);
+                            }
+                        }
+                    }
+                    continue;
                 }
-                continue;
             };
-            if count == 0 {
-                answered += 1
-            }
             let Some(oldest) = events.iter().map(|e| e.created_at).min() else {
+                per_source.entry(source).or_default();
                 continue;
             };
             let n = events.len();
             let mut added = 0;
+            let mine = per_source.entry(source).or_default();
             for e in events {
                 let size = e.as_json().len();
                 let Some(left) = budget.checked_sub(size) else {
@@ -244,13 +257,11 @@ pub async fn fetch_sample(
                 if !seen.insert((source, e.id)) {
                     continue;
                 }
-                if best.get(&e.pubkey).is_none_or(|old| newer(&e, old)) {
-                    let Some(left) = retained.checked_sub(size + 256) else {
-                        return Fetched::default();
-                    };
-                    retained = left;
-                    best.insert(e.pubkey, e);
-                }
+                let Some(left) = retained.checked_sub(size + 256) else {
+                    return Fetched::default();
+                };
+                retained = left;
+                mine.push(e);
                 added += 1;
                 if count + added >= total {
                     break;
@@ -261,8 +272,9 @@ pub async fn fetch_sample(
             }
             let next = if until == Some(oldest) {
                 if n == PAGE {
-                    tracing::warn!("saturated discovery timestamp");
-                    return Fetched::default();
+                    tracing::warn!("discovery: saturated timestamp on {url}; dropping its read");
+                    per_source.remove(&source);
+                    continue;
                 }
                 Timestamp::from_secs(oldest.as_secs() - 1)
             } else {
@@ -271,11 +283,13 @@ pub async fn fetch_sample(
             cursors.push((source, url, Some(next), count + added));
         }
     }
-    if !cursors.is_empty() {
-        return Fetched::default();
+    // Sources still paging after the round limit are incomplete too.
+    for (source, ..) in &cursors {
+        per_source.remove(source);
     }
+    let answered = per_source.len();
     Fetched {
-        events: best.into_values().collect(),
+        events: newest_per_author(per_source.into_values().flatten().collect()),
         answered,
     }
 }
