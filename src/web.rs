@@ -485,14 +485,26 @@ async fn health(State(app): State<App>) -> Response {
         .values()
         .filter(|h| h.consecutive_failures == 0)
         .count();
-    let code = if alive == 0 && !st.seeds.is_empty() {
+    // Discovery only counts as failing once it has been tried: right after a
+    // first start there is nothing yet, and that is fine.
+    let settings = app.keeper.db.settings().unwrap_or_default();
+    let (relays_fresh, blossom_fresh) = crate::keeper::discovery_fresh(&st, &settings);
+    let discovery_ok = st.last_discovery_attempt.is_none() || (relays_fresh && blossom_fresh);
+    let code = if (alive == 0 && !st.seeds.is_empty()) || !discovery_ok {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::OK
     };
     (
         code,
-        Json(json!({ "ok": code == StatusCode::OK, "seeds_alive": alive })),
+        Json(json!({
+            "ok": code == StatusCode::OK,
+            "seeds_alive": alive,
+            "discovery_ok": discovery_ok,
+            "relays_sampled": st.sampled_relay_lists,
+            "blossom_sampled": st.sampled_blossom_lists,
+            "last_discovery": st.last_discovery,
+        })),
     )
         .into_response()
 }

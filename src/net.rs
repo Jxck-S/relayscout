@@ -75,15 +75,18 @@ fn accept_frame(m: Value, filter: &Filter, limit: usize, events: &mut Vec<Event>
                 filter.match_event(&e, MatchEventOptions::new()),
                 "filter mismatch"
             );
-            ensure!(
-                e.tags.len()
-                    <= if e.kind == Kind::ContactList {
-                        5000
-                    } else {
-                        256
-                    },
-                "tag limit"
-            );
+            // Oversized events (spam relay lists with thousands of entries
+            // turn up on every indexer) are skipped, not fatal: failing the
+            // page for one of them made every discovery sample come back empty.
+            let max_tags = if e.kind == Kind::ContactList {
+                5000
+            } else {
+                256
+            };
+            if e.tags.len() > max_tags {
+                tracing::debug!("skipping event {} with {} tags", e.id, e.tags.len());
+                return Ok(false);
+            }
             e.verify()?;
             events.push(e);
         }
@@ -594,6 +597,26 @@ mod tests {
         assert!(accept_frame(json!(["EVENT", "rs", e]), &filter, 1, &mut events).is_err());
         assert!(accept_frame(json!(["EOSE", "rs"]), &filter, 1, &mut events).unwrap());
         assert_eq!(events, vec![e]);
+    }
+
+    #[test]
+    fn oversized_events_are_skipped_not_fatal() {
+        let filter = Filter::new().kind(Kind::RelayList);
+        let tags: Vec<Tag> = (0..300)
+            .map(|i| Tag::parse(["r", &format!("wss://r{i}.example")]).unwrap())
+            .collect();
+        let big = EventBuilder::new(Kind::RelayList, "")
+            .tags(tags)
+            .finalize(&Keys::generate())
+            .unwrap();
+        let ok = EventBuilder::new(Kind::RelayList, "")
+            .finalize(&Keys::generate())
+            .unwrap();
+        let mut events = vec![];
+        assert!(!accept_frame(json!(["EVENT", "rs", big]), &filter, 2, &mut events).unwrap());
+        assert!(!accept_frame(json!(["EVENT", "rs", ok]), &filter, 2, &mut events).unwrap());
+        assert!(accept_frame(json!(["EOSE", "rs"]), &filter, 2, &mut events).unwrap());
+        assert_eq!(events, vec![ok]);
     }
 
     #[test]
