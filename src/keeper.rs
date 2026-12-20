@@ -22,6 +22,8 @@ use crate::urls;
 const FRESH_SECS: u64 = 20 * 60;
 /// Popular relays sampled in discovery besides the seeds.
 const EXTRA_SOURCES: usize = 3;
+/// How often account profiles are re-read for the UI.
+const PROFILE_REFRESH_SECS: u64 = 3600;
 /// Most account-specific entries (pinned, starter, published) probed per run.
 const MAX_EXTRA_PROBES: usize = 400;
 /// Most followed authors used for trusted discovery.
@@ -43,6 +45,8 @@ pub struct Keeper {
     /// What the worker is doing right now, for the UI.
     /// What the worker is doing, and for which account (if any).
     activity: std::sync::Mutex<Option<(String, Option<i64>)>>,
+    /// When account profiles (name, picture) were last re-read.
+    profiles_read_at: std::sync::Mutex<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +112,7 @@ impl Keeper {
             work: tokio::sync::Mutex::new(()),
             busy: Default::default(),
             activity: Default::default(),
+            profiles_read_at: Default::default(),
         })
     }
 
@@ -182,6 +187,7 @@ impl Keeper {
                 return;
             }
         };
+        self.refresh_profiles_if_due(&settings).await;
         let due = if self.vault.is_locked() {
             Vec::new()
         } else {
@@ -200,6 +206,79 @@ impl Keeper {
         }
         if let Err(e) = self.run(&ids, RunKind::Scheduled, false).await {
             tracing::error!("scheduled run failed: {e:#}");
+        }
+    }
+
+    /// Re-read every account's profile (kind 0) hourly, and right after
+    /// startup, so a changed name or picture shows without waiting for the
+    /// daily list run. Read only: nothing is signed or sent.
+    async fn refresh_profiles_if_due(&self, s: &Settings) {
+        {
+            let mut at = self
+                .profiles_read_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state::now().saturating_sub(*at) < PROFILE_REFRESH_SECS {
+                return;
+            }
+            *at = state::now();
+        }
+        let Ok(accounts) = self.db.accounts(None) else {
+            return;
+        };
+        let mut where_: BTreeSet<String> = Self::seeds(s).into_iter().collect();
+        for a in &accounts {
+            where_.extend(a.state.current_relays.iter().take(20).cloned());
+        }
+        let where_: Vec<String> = where_.into_iter().collect();
+        let Ok(pks) = accounts
+            .iter()
+            .map(|a| PublicKey::from_hex(&a.pubkey))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return;
+        };
+        let filter = Filter::new().authors(pks).kind(Kind::Metadata);
+        let Ok(fetched) = tokio::time::timeout(
+            Self::timeout(s) * 3,
+            net::fetch(&where_, filter, Self::timeout(s) * 2),
+        )
+        .await
+        else {
+            return;
+        };
+        let mut updated = 0;
+        for a in &accounts {
+            let Some(ev) = fetched
+                .events
+                .iter()
+                .filter(|e| e.kind == Kind::Metadata && e.pubkey.to_hex() == a.pubkey)
+                .max_by(|x, y| {
+                    x.created_at
+                        .cmp(&y.created_at)
+                        .then_with(|| y.id.cmp(&x.id))
+                })
+            else {
+                continue;
+            };
+            let Ok(m) = Metadata::from_json(&ev.content) else {
+                continue;
+            };
+            let name = m.display_name.or(m.name).filter(|n| !n.trim().is_empty());
+            let picture = m.picture.filter(|u| u.starts_with("https://"));
+            if name == a.state.profile_name && picture == a.state.profile_picture {
+                continue;
+            }
+            let mut st = a.state.clone();
+            st.profile_name = name;
+            st.profile_picture = picture;
+            // A run that changed the account meanwhile wins; try again next hour.
+            if self.db.update_account_state(a, &st, None).is_ok() {
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            tracing::info!("profiles re-read: {updated} updated");
         }
     }
 
@@ -885,6 +964,10 @@ impl Keeper {
         };
 
         let rebroadcast_secs = pol.rebroadcast_after_days * 24 * 3600;
+        let (relay_fresh, blossom_fresh) = {
+            let st = self.state.read().await;
+            discovery_fresh(&st, s)
+        };
         let relay_action = if relay_unread {
             Action::Skip(
                 "published relay list missing or older than last seen; read looks incomplete",
@@ -913,6 +996,10 @@ impl Keeper {
                 rebroadcast_secs,
             )
         };
+        // Auto mode picks from discovery and probe results. If those are
+        // missing or stale, a "change" would only reflect missing data.
+        let relay_action = hold_if_stale(relay_action, pol.relays.mode, relay_fresh);
+        let blossom_action = hold_if_stale(blossom_action, pol.blossom.mode, blossom_fresh);
         let notes = [
             relay_action.describe("relay list", &cur_relays, &want_relays),
             blossom_action.describe("Blossom list", &cur.blossom, &want_blossom),
@@ -1222,6 +1309,30 @@ fn stale_read(seen_at: Option<u64>, got: Option<&Event>) -> bool {
     }
 }
 
+const STALE_DATA: &str = "discovery or probe data missing or stale; not changing the list";
+
+/// Whether discovery and probe results are recent and non-empty enough to
+/// act on, for relays and for Blossom servers.
+pub fn discovery_fresh(st: &state::State, s: &Settings) -> (bool, bool) {
+    let now = state::now();
+    let recent =
+        |t: Option<u64>, hours: u64| t.is_some_and(|t| now.saturating_sub(t) <= 2 * hours * 3600);
+    let base = recent(st.last_discovery, s.discovery_hours) && recent(st.last_probe, s.probe_hours);
+    (
+        base && !st.relay_popularity.is_empty() && !st.relays.is_empty(),
+        base && !st.blossom_popularity.is_empty() && !st.blossom.is_empty(),
+    )
+}
+
+/// Turn a list change into a skip when auto mode would act on stale data.
+fn hold_if_stale(action: Action, mode: Mode, fresh: bool) -> Action {
+    if action == Action::Replace && mode == Mode::Auto && !fresh {
+        Action::Skip(STALE_DATA)
+    } else {
+        action
+    }
+}
+
 fn decide(
     kind: Kind,
     managed: bool,
@@ -1312,6 +1423,37 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn stale_discovery_blocks_auto_changes_only() {
+        let s = Settings::default();
+        let mut st = State::default();
+        assert_eq!(discovery_fresh(&st, &s), (false, false));
+        assert_eq!(
+            hold_if_stale(Action::Replace, Mode::Auto, false),
+            Action::Skip(STALE_DATA)
+        );
+        assert_eq!(
+            hold_if_stale(Action::Replace, Mode::Manual, false),
+            Action::Replace
+        );
+        assert_eq!(
+            hold_if_stale(Action::Rebroadcast, Mode::Auto, false),
+            Action::Rebroadcast
+        );
+        assert_eq!(
+            hold_if_stale(Action::Replace, Mode::Auto, true),
+            Action::Replace
+        );
+
+        st.last_discovery = Some(state::now());
+        st.last_probe = Some(state::now());
+        st.relay_popularity.insert("wss://a".into(), 3);
+        st.relays.insert("wss://a".into(), Default::default());
+        assert_eq!(discovery_fresh(&st, &s), (true, false));
+        st.last_probe = Some(state::now() - 3 * s.probe_hours * 3600);
+        assert_eq!(discovery_fresh(&st, &s), (false, false));
     }
 
     #[test]
