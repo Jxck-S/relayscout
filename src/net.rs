@@ -18,7 +18,10 @@ const MAX_NIP11_BYTES: usize = 64 * 1024;
 
 use futures::SinkExt;
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
     tungstenite::{Message, protocol::WebSocketConfig},
@@ -28,9 +31,28 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PARALLEL);
 const MAX_FRAME: usize = 128 * 1024;
 const PAGE: usize = 500;
+
+// Discovery reads whole relays, so it has its own limits. Frames may be larger
+// than MAX_FRAME so that a spam list is received and skipped: refusing the
+// frame closes the connection and loses the read.
+const SAMPLE_FRAME: usize = 2 * 1024 * 1024;
+const SAMPLE_PAGE_BYTES: usize = 8 * 1024 * 1024;
+/// What one source may keep in memory. Going over drops that source only.
+const SAMPLE_RETAINED: usize = 40 * 1024 * 1024;
+/// Sources read at once, per kind.
+const SAMPLE_PARALLEL: usize = 3;
+const SAMPLE_MAX_PAGES: usize = 1000;
+/// A source slower than this is dropped.
+const SAMPLE_DEADLINE: Duration = Duration::from_secs(240);
+/// Waits before retrying a page on a new connection (rate limits, resets).
+const SAMPLE_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(8),
+    Duration::from_secs(20),
+];
 const MAX_RELAYS: usize = 150;
 
-async fn connect(url: &str) -> Result<Socket> {
+async fn connect(url: &str, max_frame: usize) -> Result<Socket> {
     let u = url::Url::parse(url)?;
     ensure!(u.scheme() == "wss", "insecure relay");
     let addresses = crate::guard::resolve_public(
@@ -41,8 +63,8 @@ async fn connect(url: &str) -> Result<Socket> {
     .map_err(anyhow::Error::msg)?;
     let stream = TcpStream::connect(addresses.as_slice()).await?;
     let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME))
-        .max_frame_size(Some(MAX_FRAME));
+        .max_message_size(Some(max_frame))
+        .max_frame_size(Some(max_frame));
     // The TCP peer is fixed. The URL is used only for the handshake and TLS identity.
     Ok(
         tokio_tungstenite::client_async_tls_with_config(url, stream, Some(config), None)
@@ -51,7 +73,10 @@ async fn connect(url: &str) -> Result<Socket> {
     )
 }
 
-async fn receive(ws: &mut Socket, remaining: &mut usize) -> Result<Value> {
+async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    remaining: &mut usize,
+) -> Result<Value> {
     loop {
         let msg = ws.next().await.context("closed")??;
         *remaining = remaining.checked_sub(msg.len() + 1).context("byte limit")?;
@@ -62,19 +87,36 @@ async fn receive(ws: &mut Socket, remaining: &mut usize) -> Result<Value> {
     }
 }
 
-fn accept_frame(m: Value, filter: &Filter, limit: usize, events: &mut Vec<Event>) -> Result<bool> {
-    if m[1] != "rs" {
+/// One page of a subscription. `received` and `oldest` also count skipped
+/// events, so paging moves past them.
+#[derive(Default)]
+struct Page {
+    events: Vec<Event>,
+    received: usize,
+    oldest: Option<Timestamp>,
+}
+
+fn accept_frame(
+    m: Value,
+    sub: &str,
+    filter: &Filter,
+    limit: usize,
+    page: &mut Page,
+) -> Result<bool> {
+    if m[1] != sub {
         return Ok(false);
     }
     match m[0].as_str() {
         Some("EOSE") => return Ok(true),
         Some("EVENT") => {
-            ensure!(events.len() < limit, "event limit");
+            ensure!(page.received < limit, "event limit");
             let e: Event = serde_json::from_value(m[2].clone())?;
             ensure!(
                 filter.match_event(&e, MatchEventOptions::new()),
                 "filter mismatch"
             );
+            page.received += 1;
+            page.oldest = Some(page.oldest.map_or(e.created_at, |t| t.min(e.created_at)));
             // Oversized events (spam relay lists with thousands of entries
             // turn up on every indexer) are skipped, not fatal: failing the
             // page for one of them made every discovery sample come back empty.
@@ -83,35 +125,53 @@ fn accept_frame(m: Value, filter: &Filter, limit: usize, events: &mut Vec<Event>
             } else {
                 256
             };
-            if e.tags.len() > max_tags {
+            if e.tags.len() > max_tags || e.as_json().len() > MAX_FRAME {
                 tracing::debug!("skipping event {} with {} tags", e.id, e.tags.len());
                 return Ok(false);
             }
             e.verify()?;
-            events.push(e);
+            page.events.push(e);
         }
-        Some("CLOSED") => bail!("subscription closed"),
+        Some("CLOSED") => bail!(
+            "subscription closed: {}",
+            m[2].as_str()
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect::<String>()
+        ),
         _ => {}
     }
     Ok(false)
 }
 
 // A closed subscription, partial result or timeout must never become an empty list.
+async fn read_page<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    sub: &str,
+    filter: &Filter,
+    limit: usize,
+    max_bytes: usize,
+) -> Result<Page> {
+    ws.send(Message::text(json!(["REQ", sub, filter]).to_string()))
+        .await?;
+    let mut page = Page::default();
+    let mut remaining = max_bytes;
+    for _ in 0..limit + 32 {
+        let m = receive(ws, &mut remaining).await?;
+        if accept_frame(m, sub, filter, limit, &mut page)? {
+            return Ok(page);
+        }
+    }
+    bail!("message limit")
+}
+
 async fn page(url: &str, filter: &Filter, limit: usize, timeout: Duration) -> Result<Vec<Event>> {
     let _permit = SLOTS.acquire().await?;
     tokio::time::timeout(timeout, async {
-        let mut ws = connect(url).await?;
-        ws.send(Message::text(json!(["REQ", "rs", filter]).to_string()))
-            .await?;
-        let mut events = Vec::new();
-        let mut remaining = 2 * 1024 * 1024;
-        for _ in 0..limit + 32 {
-            let m = receive(&mut ws, &mut remaining).await?;
-            if accept_frame(m, filter, limit, &mut events)? {
-                return Ok(events);
-            }
-        }
-        bail!("message limit")
+        let mut ws = connect(url, MAX_FRAME).await?;
+        let page = read_page(&mut ws, "rs", filter, limit, 2 * 1024 * 1024).await?;
+        Ok(page.events)
     })
     .await?
 }
@@ -175,122 +235,146 @@ pub async fn fetch(relays: &[String], filter: Filter, timeout: Duration) -> Fetc
     out
 }
 
-// Page through each source, overlapping the boundary second, and refuse a
-// saturated bucket when the relay gives us no way to advance safely.
-//
-// Fail closed per source: a source that breaks partway (an oversized frame,
-// a timeout) has its partial results dropped, so a truncated read can't skew
-// popularity. The complete reads from the other sources are kept. Before,
-// one source failing emptied the whole sample.
+/// Sample up to `total` recent events from each source, newest per author.
+///
+/// Fail closed per source: one that breaks partway, runs out of time or goes
+/// over its memory limit is dropped whole, so a truncated read can't skew
+/// popularity. No source can empty the reads of the others.
 pub async fn fetch_sample(
     relays: &[String],
     filter: Filter,
     total: usize,
     timeout: Duration,
 ) -> Fetched {
-    let mut per_source: HashMap<usize, Vec<Event>> = HashMap::new();
-    let mut budget = 192usize * 1024 * 1024;
-    let mut retained = 64usize * 1024 * 1024;
-    let mut seen = std::collections::HashSet::new();
-    let mut cursors: Vec<_> = relays
-        .iter()
-        .take(8)
-        .enumerate()
-        .map(|(source, url)| (source, url, None, 0usize))
-        .collect();
-    for _ in 0..256 {
-        if cursors.is_empty() {
-            break;
-        }
-        let mut requests = futures::stream::iter(
-            cursors
-                .into_iter()
-                .map(|(source, url, until, count)| {
-                    let mut f = filter.clone().limit(PAGE);
-                    if let Some(t) = until {
-                        f = f.until(t)
-                    }
-                    async move {
-                        (
-                            source,
-                            url,
-                            until,
-                            count,
-                            page(url, &f, PAGE, timeout).await,
-                        )
-                    }
-                })
-                .collect::<Vec<_>>(),
-        )
-        .buffer_unordered(4);
-        cursors = Vec::new();
-        while let Some((source, url, until, count, result)) = requests.next().await {
-            let events = match result {
-                Ok(events) => events,
-                Err(e) => {
-                    if count > 0 {
-                        tracing::warn!(
-                            "discovery: {url} failed after {count} events ({e:#}); dropping its partial read"
-                        );
-                        if let Some(v) = per_source.remove(&source) {
-                            for ev in &v {
-                                retained = retained.saturating_add(ev.as_json().len() + 256);
-                            }
-                        }
-                    }
-                    continue;
+    let mut reads = futures::stream::iter(
+        relays
+            .iter()
+            .take(8)
+            .map(|url| {
+                let filter = &filter;
+                async move {
+                    let read = async {
+                        let _permit = SLOTS.acquire().await?;
+                        let connect = || connect(url, SAMPLE_FRAME);
+                        read_source(connect, filter, total, timeout, &SAMPLE_BACKOFF).await
+                    };
+                    let result = tokio::time::timeout(SAMPLE_DEADLINE, read)
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("too slow")));
+                    (url, result)
                 }
-            };
-            let Some(oldest) = events.iter().map(|e| e.created_at).min() else {
-                per_source.entry(source).or_default();
-                continue;
-            };
-            let n = events.len();
-            let mut added = 0;
-            let mine = per_source.entry(source).or_default();
-            for e in events {
-                let size = e.as_json().len();
-                let Some(left) = budget.checked_sub(size) else {
-                    return Fetched::default();
-                };
-                budget = left;
-                if !seen.insert((source, e.id)) {
-                    continue;
-                }
-                let Some(left) = retained.checked_sub(size + 256) else {
-                    return Fetched::default();
-                };
-                retained = left;
-                mine.push(e);
-                added += 1;
-                if count + added >= total {
-                    break;
+            })
+            .collect::<Vec<_>>(),
+    )
+    .buffer_unordered(SAMPLE_PARALLEL);
+    let mut best = HashMap::new();
+    let mut answered = 0;
+    while let Some((url, result)) = reads.next().await {
+        match result {
+            Ok(events) => {
+                tracing::debug!("discovery: {url} gave {} authors", events.len());
+                answered += 1;
+                for e in events {
+                    keep_newest(&mut best, e);
                 }
             }
-            if count + added >= total || oldest.as_secs() == 0 {
-                continue;
-            }
-            let next = if until == Some(oldest) {
-                if n == PAGE {
-                    tracing::warn!("discovery: saturated timestamp on {url}; dropping its read");
-                    per_source.remove(&source);
-                    continue;
-                }
-                Timestamp::from_secs(oldest.as_secs() - 1)
-            } else {
-                oldest
-            };
-            cursors.push((source, url, Some(next), count + added));
+            Err(e) => tracing::warn!("discovery: {url} dropped: {e:#}"),
         }
     }
-    // Sources still paging after the round limit are incomplete too.
-    for (source, ..) in &cursors {
-        per_source.remove(source);
-    }
-    let answered = per_source.len();
     Fetched {
-        events: newest_per_author(per_source.into_values().flatten().collect()),
+        events: best.into_values().collect(),
         answered,
+    }
+}
+
+/// Page through one source, overlapping the boundary second, and refuse a
+/// saturated second when the relay gives us no way to advance safely.
+///
+/// All pages share one connection: a connection per page got us rate limited
+/// (429, 503) long before the sample was complete.
+async fn read_source<S, C, Fut>(
+    connect: C,
+    filter: &Filter,
+    total: usize,
+    timeout: Duration,
+    backoff: &[Duration],
+) -> Result<Vec<Event>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    C: Fn() -> Fut,
+    Fut: Future<Output = Result<WebSocketStream<S>>>,
+{
+    let mut ws = None;
+    let mut best = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut retained = 0;
+    let mut until = None;
+    for n in 0..SAMPLE_MAX_PAGES {
+        let mut f = filter.clone().limit(PAGE);
+        if let Some(t) = until {
+            f = f.until(t);
+        }
+        let sub = format!("rs{n}");
+        let mut waits = backoff.iter();
+        let page = loop {
+            let attempt = tokio::time::timeout(timeout, async {
+                let mut sock = match ws.take() {
+                    Some(sock) => sock,
+                    None => connect().await?,
+                };
+                let page = read_page(&mut sock, &sub, &f, PAGE, SAMPLE_PAGE_BYTES).await?;
+                sock.send(Message::text(json!(["CLOSE", sub]).to_string()))
+                    .await?;
+                anyhow::Ok((sock, page))
+            })
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
+            match attempt {
+                Ok((sock, page)) => {
+                    ws = Some(sock);
+                    break page;
+                }
+                Err(e) => match waits.next() {
+                    Some(wait) => tokio::time::sleep(*wait).await,
+                    None => {
+                        return Err(e.context(format!("failed after {} events", seen.len())));
+                    }
+                },
+            }
+        };
+        let Some(oldest) = page.oldest else {
+            return Ok(best.into_values().collect());
+        };
+        for e in page.events {
+            if !seen.insert(e.id) {
+                continue;
+            }
+            retained += e.as_json().len() + 256;
+            ensure!(retained <= SAMPLE_RETAINED, "sample too large");
+            keep_newest(&mut best, e);
+            if seen.len() >= total {
+                return Ok(best.into_values().collect());
+            }
+        }
+        if oldest.as_secs() == 0 {
+            return Ok(best.into_values().collect());
+        }
+        until = Some(if until == Some(oldest) {
+            ensure!(page.received < PAGE, "saturated timestamp");
+            Timestamp::from_secs(oldest.as_secs() - 1)
+        } else {
+            oldest
+        });
+    }
+    bail!("too many pages")
+}
+
+fn keep_newest(best: &mut HashMap<PublicKey, Event>, e: Event) {
+    match best.get(&e.pubkey) {
+        Some(cur) if !newer(&e, cur) => {}
+        _ => {
+            best.insert(e.pubkey, e);
+        }
     }
 }
 
@@ -298,12 +382,7 @@ pub async fn fetch_sample(
 pub fn newest_per_author(events: Vec<Event>) -> Vec<Event> {
     let mut best: HashMap<PublicKey, Event> = HashMap::new();
     for e in events {
-        match best.get(&e.pubkey) {
-            Some(cur) if !newer(&e, cur) => {}
-            _ => {
-                best.insert(e.pubkey, e);
-            }
-        }
+        keep_newest(&mut best, e);
     }
     best.into_values().collect()
 }
@@ -521,7 +600,7 @@ async fn deliver(
 ) -> Result<Option<String>> {
     let _permit = SLOTS.acquire().await?;
     tokio::time::timeout(timeout, async {
-        let mut ws = connect(url).await?;
+        let mut ws = connect(url, MAX_FRAME).await?;
         ensure!(authorized()?, "publishing disabled");
         ws.send(Message::text(json!(["EVENT", event]).to_string()))
             .await?;
@@ -601,16 +680,27 @@ mod tests {
         let e = EventBuilder::new(Kind::RelayList, "")
             .finalize(&Keys::generate())
             .unwrap();
-        let mut events = vec![];
-        assert!(!accept_frame(json!(["EOSE", "other"]), &filter, 1, &mut events).unwrap());
-        assert!(accept_frame(json!(["CLOSED", "rs", "blocked"]), &filter, 1, &mut events).is_err());
+        let mut page = Page::default();
+        assert!(!accept_frame(json!(["EOSE", "other"]), "rs", &filter, 1, &mut page).unwrap());
+        assert!(
+            accept_frame(
+                json!(["CLOSED", "rs", "blocked"]),
+                "rs",
+                &filter,
+                1,
+                &mut page
+            )
+            .is_err()
+        );
         let mut bad = json!(["EVENT", "rs", e]);
         bad[2]["content"] = json!("tampered");
-        assert!(accept_frame(bad, &filter, 1, &mut events).is_err());
-        assert!(!accept_frame(json!(["EVENT", "rs", e]), &filter, 1, &mut events).unwrap());
-        assert!(accept_frame(json!(["EVENT", "rs", e]), &filter, 1, &mut events).is_err());
-        assert!(accept_frame(json!(["EOSE", "rs"]), &filter, 1, &mut events).unwrap());
-        assert_eq!(events, vec![e]);
+        assert!(accept_frame(bad, "rs", &filter, 1, &mut page).is_err());
+        // An error ends the page, so the next read starts a new one.
+        let mut page = Page::default();
+        assert!(!accept_frame(json!(["EVENT", "rs", e]), "rs", &filter, 1, &mut page).unwrap());
+        assert!(accept_frame(json!(["EVENT", "rs", e]), "rs", &filter, 1, &mut page).is_err());
+        assert!(accept_frame(json!(["EOSE", "rs"]), "rs", &filter, 1, &mut page).unwrap());
+        assert_eq!(page.events, vec![e]);
     }
 
     #[test]
@@ -626,11 +716,12 @@ mod tests {
         let ok = EventBuilder::new(Kind::RelayList, "")
             .finalize(&Keys::generate())
             .unwrap();
-        let mut events = vec![];
-        assert!(!accept_frame(json!(["EVENT", "rs", big]), &filter, 2, &mut events).unwrap());
-        assert!(!accept_frame(json!(["EVENT", "rs", ok]), &filter, 2, &mut events).unwrap());
-        assert!(accept_frame(json!(["EOSE", "rs"]), &filter, 2, &mut events).unwrap());
-        assert_eq!(events, vec![ok]);
+        let mut page = Page::default();
+        assert!(!accept_frame(json!(["EVENT", "rs", big]), "rs", &filter, 2, &mut page).unwrap());
+        assert!(!accept_frame(json!(["EVENT", "rs", ok]), "rs", &filter, 2, &mut page).unwrap());
+        assert!(accept_frame(json!(["EOSE", "rs"]), "rs", &filter, 2, &mut page).unwrap());
+        assert_eq!(page.events, vec![ok]);
+        assert_eq!(page.received, 2);
     }
 
     #[test]
@@ -701,5 +792,124 @@ mod tests {
             expected
         );
         assert_eq!(newest_per_author(vec![b, a])[0].id, expected);
+    }
+
+    type Pipe = WebSocketStream<tokio::io::DuplexStream>;
+
+    fn list(at: u64, tags: usize) -> Event {
+        EventBuilder::new(Kind::RelayList, "")
+            .tags((0..tags).map(|i| Tag::parse(["r", &format!("wss://r{i}.example")]).unwrap()))
+            .custom_created_at(Timestamp::from_secs(at))
+            .finalize(&Keys::generate())
+            .unwrap()
+    }
+
+    /// A relay holding `events`. It hangs up after `pages` answers.
+    async fn relay(events: Vec<Event>, pages: usize) -> Result<Pipe> {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (a, b) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            let mut ws = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+            let mut answered = 0;
+            while let Some(Ok(Message::Text(t))) = ws.next().await {
+                let m: Value = serde_json::from_str(&t).unwrap();
+                if m[0] != "REQ" {
+                    continue;
+                }
+                if answered == pages {
+                    return;
+                }
+                answered += 1;
+                let until = m[2]["until"].as_u64().unwrap_or(u64::MAX);
+                let mut hits: Vec<_> = events
+                    .iter()
+                    .filter(|e| e.created_at.as_secs() <= until)
+                    .collect();
+                hits.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                for e in hits.into_iter().take(PAGE) {
+                    let frame = json!(["EVENT", m[1], e]).to_string();
+                    ws.send(Message::text(frame)).await.unwrap();
+                }
+                let eose = json!(["EOSE", m[1]]).to_string();
+                ws.send(Message::text(eose)).await.unwrap();
+            }
+        });
+        Ok(WebSocketStream::from_raw_socket(a, Role::Client, None).await)
+    }
+
+    async fn sample(events: &[Event], pages: usize, retries: usize) -> (Result<usize>, usize) {
+        let connections = std::cell::Cell::new(0);
+        let connect = || {
+            connections.set(connections.get() + 1);
+            relay(events.to_vec(), pages)
+        };
+        let filter = Filter::new().kind(Kind::RelayList);
+        let backoff = vec![Duration::ZERO; retries];
+        let got = read_source(connect, &filter, 10_000, Duration::from_secs(20), &backoff).await;
+        (got.map(|v| v.len()), connections.get())
+    }
+
+    #[tokio::test]
+    async fn sampling_pages_over_one_connection() {
+        let events: Vec<_> = (0..1200).map(|i| list(10_000 + i, 1)).collect();
+        let (got, connections) = sample(&events, 100, 0).await;
+        assert_eq!((got.unwrap(), connections), (1200, 1));
+    }
+
+    #[tokio::test]
+    async fn sampling_reconnects_and_resumes() {
+        let events: Vec<_> = (0..1200).map(|i| list(10_000 + i, 1)).collect();
+        let (got, connections) = sample(&events, 1, 1).await;
+        assert_eq!(got.unwrap(), 1200);
+        assert!(connections > 1);
+        // Without a retry left, a partial read is an error, not a short sample.
+        assert!(sample(&events, 1, 0).await.0.is_err());
+    }
+
+    #[tokio::test]
+    async fn sampling_moves_past_a_page_of_spam() {
+        let mut events: Vec<_> = (0..PAGE as u64).map(|i| list(20_000 + i, 300)).collect();
+        // Bigger than MAX_FRAME, which used to close the connection.
+        events.push(list(30_000, 5000));
+        events.extend((0..10).map(|i| list(10_000 + i, 1)));
+        assert_eq!(sample(&events, 100, 0).await.0.unwrap(), 10);
+    }
+
+    /// Reads the default seeds for real: cargo test live_sample -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the network"]
+    async fn live_sample() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("relayscout=debug")
+            .try_init();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let s = crate::settings::Settings::default();
+        let mut seeds = s.seeds;
+        seeds.extend(["wss://nos.lol".into(), "wss://relay.damus.io".into()]);
+        let timeout = Duration::from_secs(s.probe_timeout_secs) * 4;
+        let start = Instant::now();
+        let (r, b) = tokio::join!(
+            fetch_sample(
+                &seeds,
+                Filter::new().kind(Kind::RelayList),
+                s.sample_lists,
+                timeout
+            ),
+            fetch_sample(
+                &seeds,
+                Filter::new().kind(Kind::BlossomServerList),
+                s.sample_lists,
+                timeout
+            ),
+        );
+        println!(
+            "{} relay lists from {}, {} Blossom lists from {}, {:?}",
+            r.events.len(),
+            r.answered,
+            b.events.len(),
+            b.answered,
+            start.elapsed()
+        );
+        assert!(r.answered >= 3 && b.answered >= 1);
     }
 }
