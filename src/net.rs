@@ -43,7 +43,9 @@ const SAMPLE_RETAINED: usize = 40 * 1024 * 1024;
 const SAMPLE_PARALLEL: usize = 3;
 const SAMPLE_MAX_PAGES: usize = 1000;
 /// A source slower than this is dropped.
-const SAMPLE_DEADLINE: Duration = Duration::from_secs(240);
+const SAMPLE_DEADLINE: Duration = Duration::from_secs(150);
+/// When this runs out, the sources read so far are used and the rest dropped.
+pub const SAMPLE_TOTAL: Duration = Duration::from_secs(300);
 /// Waits before retrying a page on a new connection (rate limits, resets).
 const SAMPLE_BACKOFF: [Duration; 3] = [
     Duration::from_secs(2),
@@ -269,7 +271,16 @@ pub async fn fetch_sample(
     .buffer_unordered(SAMPLE_PARALLEL);
     let mut best = HashMap::new();
     let mut answered = 0;
-    while let Some((url, result)) = reads.next().await {
+    let deadline = tokio::time::Instant::now() + SAMPLE_TOTAL;
+    loop {
+        let (url, result) = match tokio::time::timeout_at(deadline, reads.next()).await {
+            Ok(Some(read)) => read,
+            Ok(None) => break,
+            Err(_) => {
+                tracing::warn!("discovery: out of time, using the {answered} sources read");
+                break;
+            }
+        };
         match result {
             Ok(events) => {
                 tracing::debug!("discovery: {url} gave {} authors", events.len());
@@ -911,5 +922,6 @@ mod tests {
             start.elapsed()
         );
         assert!(r.answered >= 3 && b.answered >= 1);
+        assert!(start.elapsed() < SAMPLE_TOTAL + Duration::from_secs(5));
     }
 }
