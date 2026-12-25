@@ -33,6 +33,10 @@ const MAX_TRUSTED_AUTHORS: usize = 5000;
 const AUTHOR_CHUNK: usize = 200;
 /// After a failed run, try again this soon (or at the normal interval if sooner).
 const RETRY_SECS: u64 = 3600;
+/// Longest a discovery may take. The sampler has to give up first, so that it
+/// can return the sources it did read.
+const DISCOVERY_DEADLINE: Duration = Duration::from_secs(420);
+const _: () = assert!(net::SAMPLE_TOTAL.as_secs() < DISCOVERY_DEADLINE.as_secs());
 
 pub struct Keeper {
     pub db: Arc<Db>,
@@ -310,15 +314,13 @@ impl Keeper {
         {
             self.set_activity(Some("discovering relays and Blossom servers"));
             self.state.write().await.last_discovery_attempt = Some(state::now());
-            if tokio::time::timeout(Duration::from_secs(180), self.discover(&settings))
+            if tokio::time::timeout(DISCOVERY_DEADLINE, self.discover(&settings))
                 .await
                 .is_err()
             {
-                self.db.log(
-                    None,
-                    "warn",
-                    "discovery deadline exceeded, keeping previous sample",
-                );
+                let w = "discovery deadline exceeded, keeping previous sample";
+                tracing::warn!("{w}");
+                self.db.log(None, "warn", w);
             }
             full_probe = true;
         }
@@ -557,6 +559,7 @@ impl Keeper {
             }
             for u in mine {
                 if relay_pop.len() >= 20000 {
+                    self.too_many_urls();
                     return;
                 }
                 if !Self::relay_excluded(s, &u) {
@@ -570,6 +573,7 @@ impl Keeper {
             let mine: BTreeSet<String> = server_tags(ev).collect();
             for u in mine {
                 if blossom_pop.len() >= 20000 {
+                    self.too_many_urls();
                     return;
                 }
                 if !Self::blossom_excluded(s, &u) {
@@ -614,6 +618,12 @@ impl Keeper {
         st.sample_mode = Some(mode.to_string());
         st.trusted_authors = n_trusted;
         st.last_discovery = Some(t);
+    }
+
+    fn too_many_urls(&self) {
+        let w = "discovery found too many different servers, keeping the previous sample";
+        tracing::warn!("{w}");
+        self.db.log(None, "warn", w);
     }
 
     /// The managed accounts and everyone they follow (kind 3).
