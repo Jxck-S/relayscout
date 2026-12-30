@@ -148,7 +148,7 @@ async fn run(secrets: crypto::Secrets) -> Result<()> {
             };
             let pw = crypto::random_password();
             db.set_password(&u, &crypto::hash_password(&pw)?, true, None)?;
-            println!("new temporary password for {}: {pw}", u.username);
+            println!("new temporary password: {pw}");
             Ok(())
         }
         Command::CheckSeeds => {

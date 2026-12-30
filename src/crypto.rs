@@ -565,14 +565,14 @@ mod tests {
 
     #[test]
     fn seal_and_open() {
-        let v = Vault::from_key(&[7u8; 32]);
+        let v = Vault::from_key(&random_bytes());
         let blob = v.seal("nsec1secret", "pk1").unwrap();
         assert_eq!(blob[0], V2);
         let (pt, legacy) = v.open(&blob, "pk1").unwrap();
         assert_eq!(pt.as_str(), "nsec1secret");
         assert!(!legacy);
         assert!(v.open(&blob, "pk2").is_err(), "bound to its pubkey");
-        assert!(Vault::from_key(&[8u8; 32]).open(&blob, "pk1").is_err());
+        assert!(Vault::from_key(&random_bytes()).open(&blob, "pk1").is_err());
         let mut bad = blob.clone();
         *bad.last_mut().unwrap() ^= 1;
         assert!(v.open(&bad, "pk1").is_err(), "tampering is detected");
@@ -580,7 +580,7 @@ mod tests {
 
     #[test]
     fn legacy_blobs_open_and_are_flagged() {
-        let master = [9u8; 32];
+        let master: [u8; 32] = random_bytes();
         let old = Aes256Gcm::new(&Key::<Aes256Gcm>::from(master));
         let n: [u8; GCM_NONCE] = random_bytes();
         let mut blob = n.to_vec();
@@ -604,7 +604,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rs-vault-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(KEY_FILE);
-        let master = [3u8; 32];
+        let master: [u8; 32] = random_bytes();
         write_private(&path, &hex::encode(master), false).unwrap();
         let sealed = Vault::from_key(&master).seal("nsec1x", "pk").unwrap();
 
