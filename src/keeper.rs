@@ -1569,7 +1569,11 @@ mod tests {
             )
             .unwrap();
         let a = db.account(id).unwrap().unwrap();
-        let k = Keeper::new(db, Arc::new(Vault::from_key(&[0; 32]))).unwrap();
+        let k = Keeper::new(
+            db,
+            Arc::new(Vault::from_key(&crate::crypto::random_bytes())),
+        )
+        .unwrap();
         let cur = Current {
             answered: 1,
             blossom: s(&["https://a.org/", "https://b.org/"]),
@@ -1597,7 +1601,7 @@ mod tests {
     async fn enforce_age_seeds_and_starter_scope() {
         let k = Keeper::new(
             Arc::new(Db::memory().unwrap()),
-            Arc::new(Vault::from_key(&[0; 32])),
+            Arc::new(Vault::from_key(&crate::crypto::random_bytes())),
         )
         .unwrap();
         let s = Settings::default();

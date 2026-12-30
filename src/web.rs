@@ -626,8 +626,10 @@ async fn logout(State(app): State<App>, jar: CookieJar) -> ApiResult<(CookieJar,
     if let Some(c) = jar.get(app.cookie_name()) {
         app.db.delete_session(&crypto::token_hash(c.value()))?;
     }
+    // Same attributes as the login cookie: browsers ignore a `__Host-` removal
+    // that isn't Secure.
     Ok((
-        jar.remove(Cookie::build(app.cookie_name()).path("/").build()),
+        jar.remove(session_cookie(&app, String::new())),
         StatusCode::NO_CONTENT,
     ))
 }
@@ -1424,7 +1426,9 @@ mod tests {
 
     fn app() -> App {
         let db = Arc::new(Db::memory().unwrap());
-        let vault = Arc::new(crate::crypto::Vault::from_key(&[1u8; 32]));
+        let vault = Arc::new(crate::crypto::Vault::from_key(
+            &crate::crypto::random_bytes(),
+        ));
         let keeper = Arc::new(Keeper::new(db.clone(), vault).unwrap());
         App::new(db, keeper, opts())
     }
@@ -1949,5 +1953,25 @@ mod tests {
             router(a).oneshot(req).await.unwrap().status(),
             StatusCode::NO_CONTENT
         );
+    }
+
+    #[tokio::test]
+    async fn logout_removal_matches_the_login_cookie() {
+        for secure in [true, false] {
+            let mut a = app();
+            Arc::make_mut(&mut a.opts).secure_cookies = secure;
+            let login = format!("{}=token", a.cookie_name());
+            let resp = router(a)
+                .oneshot(post("/api/logout", json!({}), Some(&login)))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+            let c = Cookie::parse(resp.headers()["set-cookie"].to_str().unwrap()).unwrap();
+            assert_eq!(c.value(), "");
+            assert_eq!(c.max_age(), Some(time::Duration::ZERO));
+            assert_eq!(c.path(), Some("/"));
+            assert_eq!(c.http_only(), Some(true));
+            assert_eq!(c.secure().unwrap_or(false), secure);
+        }
     }
 }
